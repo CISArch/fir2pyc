@@ -1750,9 +1750,22 @@ class ModuleLower:
                                             (wssa, src_name, src_lf, w))
                                     break
 
+        # Dependency-ordered emission: an instance whose input drivers
+        # reference another instance's output emits AFTER it, so the consumer
+        # reads the callee's result SSA directly and no prewired wire (and
+        # its wire+assign alias chain) is created.  Cyclic dependencies fall
+        # back to declaration order for the remainder and still get prewires
+        # from _prewire_instance_outputs.  The alias chains from the old
+        # declaration-order emission wrapped register data inputs in layers
+        # of wire indirection that pycc's alias handling (reg-lane d
+        # pointers, probe aliases) mishandled on the full Rocket design --
+        # e.g. Frontend.s2_valid's D cone -- leaving the register stuck at
+        # its init value while the standalone module emit worked perfectly.
+        order = self._inst_dep_order()
         self._prewire_instance_outputs()
 
-        for iname, info in self.inst_info.items():
+        for iname in order:
+            info = self.inst_info[iname]
             ins, outs = info["in"], info["out"]
             if info["module"].ext:
                 self.stats["extmod_inst"] += 1
@@ -1839,19 +1852,41 @@ class ModuleLower:
         names = list(self.inst_info.keys())
         # Build dependency graph: name -> set of names it depends on
         deps = {n: set() for n in names}
+        inst_roots = set(self.inst_info.keys())
+
+        def add_root_deps(e, acc):
+            """Collect instance names referenced by expr e, expanding node
+            definitions (a node's expr may itself reference instances -- the
+            single-level chain peel missed this, so `q.io.enq.valid <= n1`
+            with `n1 = or(p.io.resp.valid, 0)` recorded no dependency and
+            the consumer still emitted before its provider)."""
+            stack = [e]
+            seen = set()
+            while stack:
+                cur = stack.pop()
+                if cur is None or id(cur) in seen:
+                    continue
+                seen.add(id(cur))
+                if cur.kind == "ref":
+                    if cur.name in inst_roots and cur.name != n:
+                        acc.add(cur.name)
+                    d = self.env.decls.get(cur.name)
+                    if isinstance(d, Node):
+                        stack.append(d.expr)
+                elif cur.kind in ("subfield", "subindex"):
+                    stack.append(cur.base)
+                elif cur.kind == "subaccess":
+                    stack.append(cur.base)
+                    stack.append(cur.index)
+                elif cur.kind == "prim":
+                    stack.extend(cur.args)
+
         for n, info in self.inst_info.items():
             for lf in info["in"]:
                 for _c, v, _r in lf.drivers:
                     if v is None:
                         continue
-                    # peel static chain to find root
-                    cur = v
-                    while cur is not None and cur.kind in ("subfield", "subindex", "subaccess"):
-                        cur = cur.base
-                    if cur is not None and cur.kind == "ref" \
-                            and cur.name in self.inst_info \
-                            and cur.name != n:
-                        deps[n].add(cur.name)
+                    add_root_deps(v, deps[n])
 
         # Kahn topological sort
         from collections import deque
