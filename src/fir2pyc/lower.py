@@ -2556,13 +2556,6 @@ class ModuleLower:
                 return self._agg_value_inst(root, path, t)
             lf = self.leaf(root, path, t, is_input=True)
             out = self.inst_out_ssa.get((lf.root, lf.path))
-            if out is None and __import__('os').environ.get('F2P_MISSDBG'):
-                import traceback as _tb
-                _m = self.env.circuit.modules.get(decl.module)
-                if not (_m is not None and _m.ext):
-                    _tb.print_stack()
-                    print(f'MISSDBG: inst_out_ssa miss {self.mod.name} '
-                          f'{root}{path}', flush=True)
             if out is not None:
                 if lf.is_clockish:
                     return out, 1, False
