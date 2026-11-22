@@ -248,14 +248,18 @@ def test_forward_reference_through_vector_index(tmp_path):
     I-cache treat the fetch as uncacheable and never refill.
     """
     body = func_body(emit(tmp_path, VECIDX_FIR), "T")
-    wires = [ln for ln in body.splitlines() if "pyc.wire" in ln]
+    wires = [ln.split("=")[0].strip() for ln in body.splitlines()
+             if "pyc.wire" in ln]
     assert wires, body
     consumer = [ln for ln in body.splitlines()
                 if "pyc.instance" in ln and 'name = "a"' in ln]
     assert consumer, body
-    wire_ssa = wires[0].split("=")[0].strip()
-    assert wire_ssa in consumer[0], consumer[0]
-    assert f"pyc.assign {wire_ssa}" in body, body
+    # Every instance output is pre-wired now, so find the wire `a` actually
+    # consumes; it must be assigned (from @VecMod's result), proving the
+    # forward reference carries the real value instead of constant 0.
+    used = [w for w in wires if w in consumer[0]]
+    assert used, consumer[0]
+    assert any(f"pyc.assign {w}," in body for w in used), body
 
 
 UNRESET_FIR = """

@@ -1272,6 +1272,11 @@ class ModuleLower:
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
         self._emit_wires()
         self._emit_mems()
+        # Seed instance-output wires BEFORE regs: a never-reset reg's
+        # init=next fold (and any other pre-instance fold) must already see
+        # them, or references into later-declared instances poison the
+        # expression memo with constant 0.
+        self._prewire_instance_outputs()
         self._emit_regs()
         self._emit_instances()
         self._emit_assigns()
@@ -1658,6 +1663,44 @@ class ModuleLower:
             return None
         return "".join(parts) if parts else "."
 
+    def _prewire_instance_outputs(self) -> None:
+        """Pre-create a pyc.wire for every (non-ext) instance output leaf
+        and seed inst_out_ssa with those wires.
+
+        Instance input operands are folded in declaration order, and a
+        driver cone that references a LATER instance's output through a
+        node/wire chain (Rocket: fq.io.enq.valid <= or(icache.io.resp.valid,
+        ...) with `inst fq` declared before `inst icache`) used to miss
+        inst_out_ssa entirely and silently degrade to constant 0 -- the
+        same dropped-connect failure class the wire-breaking pre-scan
+        addresses, but node-rooted, which that pre-scan cannot see.  Seeding
+        wires up front makes instance outputs resolvable at any point
+        (including reg init/d folds that run before instance emission);
+        each instance op then assigns its results into the wires.
+
+        ext_module outputs are NOT pre-wired: their results are
+        combinationally live on their inputs per Decision 0134/0135, so
+        pre-wiring would close same-tick loops through the black box and
+        trip pyc-check-comb-cycles (Rocket TestHarness: SimDTM <-> ldut
+        debug handshake).  Ext instances keep the historical behaviour:
+        results resolve only after their own emission, and a reference from
+        an earlier site folds to constant 0 (surfaced as the
+        ext_out_forward_ref note) -- benign for Rocket, whose DTM sits idle
+        during boot.
+        """
+        for iname0, info0 in self.inst_info.items():
+            if info0["module"].ext:
+                continue
+            for lf0 in info0["out"]:
+                if lf0.is_clockish:
+                    continue
+                if (lf0.root, lf0.path) in self.inst_out_ssa:
+                    continue
+                w0 = max(lf0.width, 1)
+                wssa0 = self.tmp()
+                self.lines.append(f"  {wssa0} = pyc.wire : i{w0}")
+                self.inst_out_ssa[(lf0.root, lf0.path)] = wssa0
+
     def _emit_instances_single_pass(self) -> None:
         """Single-pass instance emission with wire-breaking for backward
         references.  When instance A's input driver references instance B's
@@ -1722,28 +1765,7 @@ class ModuleLower:
                                             (wssa, src_name, src_lf, w))
                                     break
 
-        # Phase 0: pre-create a pyc.wire for EVERY instance output leaf
-        # (ext and regular) before any instance is emitted, and seed
-        # inst_out_ssa with those wires.  Instance input operands are folded
-        # during emission in declaration order, and a driver cone that
-        # references a LATER instance's output through a node/wire chain
-        # (Rocket: fq.io.enq.valid <= or(icache.io.resp.valid, ...) with
-        # `inst fq` declared before `inst icache`) used to miss
-        # inst_out_ssa entirely and silently degrade to constant 0 -- the
-        # same dropped-connect failure class as the wire-breaking pre-scan
-        # above, but node-rooted, which that pre-scan cannot see.  Seeding
-        # wires up front makes instance outputs resolvable at any point;
-        # each instance op then assigns its results into the wires.
-        for iname0, info0 in self.inst_info.items():
-            for lf0 in info0["out"]:
-                if lf0.is_clockish:
-                    continue
-                if (lf0.root, lf0.path) in self.inst_out_ssa:
-                    continue
-                w0 = max(lf0.width, 1)
-                wssa0 = self.tmp()
-                self.lines.append(f"  {wssa0} = pyc.wire : i{w0}")
-                self.inst_out_ssa[(lf0.root, lf0.path)] = wssa0
+        self._prewire_instance_outputs()
 
         for iname, info in self.inst_info.items():
             ins, outs = info["in"], info["out"]
@@ -2534,6 +2556,13 @@ class ModuleLower:
                 return self._agg_value_inst(root, path, t)
             lf = self.leaf(root, path, t, is_input=True)
             out = self.inst_out_ssa.get((lf.root, lf.path))
+            if out is None and __import__('os').environ.get('F2P_MISSDBG'):
+                import traceback as _tb
+                _m = self.env.circuit.modules.get(decl.module)
+                if not (_m is not None and _m.ext):
+                    _tb.print_stack()
+                    print(f'MISSDBG: inst_out_ssa miss {self.mod.name} '
+                          f'{root}{path}', flush=True)
             if out is not None:
                 if lf.is_clockish:
                     return out, 1, False
