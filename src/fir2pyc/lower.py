@@ -1722,6 +1722,29 @@ class ModuleLower:
                                             (wssa, src_name, src_lf, w))
                                     break
 
+        # Phase 0: pre-create a pyc.wire for EVERY instance output leaf
+        # (ext and regular) before any instance is emitted, and seed
+        # inst_out_ssa with those wires.  Instance input operands are folded
+        # during emission in declaration order, and a driver cone that
+        # references a LATER instance's output through a node/wire chain
+        # (Rocket: fq.io.enq.valid <= or(icache.io.resp.valid, ...) with
+        # `inst fq` declared before `inst icache`) used to miss
+        # inst_out_ssa entirely and silently degrade to constant 0 -- the
+        # same dropped-connect failure class as the wire-breaking pre-scan
+        # above, but node-rooted, which that pre-scan cannot see.  Seeding
+        # wires up front makes instance outputs resolvable at any point;
+        # each instance op then assigns its results into the wires.
+        for iname0, info0 in self.inst_info.items():
+            for lf0 in info0["out"]:
+                if lf0.is_clockish:
+                    continue
+                if (lf0.root, lf0.path) in self.inst_out_ssa:
+                    continue
+                w0 = max(lf0.width, 1)
+                wssa0 = self.tmp()
+                self.lines.append(f"  {wssa0} = pyc.wire : i{w0}")
+                self.inst_out_ssa[(lf0.root, lf0.path)] = wssa0
+
         for iname, info in self.inst_info.items():
             ins, outs = info["in"], info["out"]
             if info["module"].ext:
@@ -1782,7 +1805,14 @@ class ModuleLower:
                 self.lines.append(
                     f"  {', '.join(reslist)} = pyc.instance {args} {callee}{ty}")
                 for lf, ssa in zip(outs, reslist):
-                    self.inst_out_ssa[(lf.root, lf.path)] = ssa
+                    wssa = self.inst_out_ssa.get((lf.root, lf.path))
+                    if wssa is not None and wssa != ssa:
+                        # Phase-0 pre-created wire (see above): publish the
+                        # instance result into it; inst_out_ssa keeps
+                        # pointing at the wire so early folding sites and
+                        # late ones read one and the same value.
+                        self.lines.append(
+                            f"  pyc.assign {wssa}, {ssa} : i{max(lf.width, 1)}")
             else:
                 self.lines.append(
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")

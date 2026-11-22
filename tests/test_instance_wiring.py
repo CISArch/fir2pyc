@@ -102,12 +102,15 @@ def test_connect_before_inst_declaration(tmp_path):
     body = func_body(emit(tmp_path, CYCLE_FIR), "Top")
 
     # Both instances keep their single input: two `pyc.wire`s break the cycle
-    # and are driven afterwards by `pyc.assign`.
+    # and are driven afterwards by `pyc.assign`.  (Instance *outputs* are now
+    # also published through pre-created wires -- see
+    # test_node_chain_forward_reference_through_later_instance -- so wire and
+    # assign counts are lower bounds, not exact.)
     insts = re.findall(r"= pyc\.instance .*callee = @(?:Mem|Ldut)", body)
     assert len(insts) == 2, body
     assert body.count("pyc.instance") == 2
-    assert body.count("pyc.wire") == 2
-    assert body.count("pyc.assign") == 2
+    assert body.count("pyc.wire") >= 2
+    assert body.count("pyc.assign") >= 2
     # No instance may gain an extra result (the old bug turned `ldut.in` into
     # an output, giving @Ldut two results and no inputs).
     for name in ("Mem", "Ldut"):
@@ -155,7 +158,20 @@ def test_bulk_connect_flipped_member_reverse_direction(tmp_path):
     returned = [t.strip() for t in m.group(1).split(",")]
 
     # The host's `ready` output must come from the Slave instance, not 0.
-    driven = [r for r in returned if r in results]
+    # Instance outputs are published through pre-created wires now, so follow
+    # assign hops until reaching an instance result (or not).
+    # assigns: dst -> src
+    assigns = {m.group(1): m.group(2) for m in
+               re.finditer(r"pyc\.assign (%[\w]+), (%[\w]+)", body)}
+
+    def from_instance(tok: str, seen: frozenset = frozenset()) -> bool:
+        if tok in results:
+            return True
+        if tok in assigns and tok not in seen:
+            return from_instance(assigns[tok], seen | {tok})
+        return False
+
+    driven = [r for r in returned if from_instance(r)]
     assert driven, f"no output driven by an instance:\n{body}"
     assert not [r for r in returned if r in consts], (
         f"output tied to a constant:\n{body}")
@@ -278,3 +294,78 @@ def test_never_reset_reg_tracks_next_during_reset(tmp_path):
     # a constant 0.
     assert init_operand != "pyc::cpp::Bits<8>{}" and "constant 0" not in body, body
     assert init_operand == d_operand or init_operand.startswith("%"), (d_operand, init_operand)
+
+
+
+# ---------------------------------------------------------------------------
+# 6. An instance input whose driver *chain* (via nodes) references a
+# LATER-declared instance's output.
+#
+# Rocket's Frontend: `fq.io.enq.valid <= or(icache.io.resp.valid, ...)` with
+# `inst fq` declared before `inst icache`.  Instances emit in declaration
+# order; folding fq's input operand evaluated icache.io.resp.valid while
+# icache was unemitted, silently degrading it to constant 0 -- the fetch
+# queue then never enqueued and the PC froze at the reset vector.
+# ---------------------------------------------------------------------------
+
+NODE_FWD_FIR = """\
+FIRRTL version 1.1.0
+circuit Top :
+  module Prod :
+    input clock : Clock
+    input en : UInt<1>
+    output io : { resp : { valid : UInt<1>, bits : { data : UInt<8> } } }
+    io.resp.valid <= en
+    io.resp.bits.data <= UInt<8>("h5a")
+
+  module Cons :
+    input clock : Clock
+    input reset : UInt<1>
+    input io : { enq : { flip ready : UInt<1>, valid : UInt<1>, bits : { pc : UInt<8> } } }
+    output qout : UInt<8>
+    io.enq.ready <= UInt<1>("h1")
+    qout <= UInt<8>("h0")
+
+  module Top :
+    input clock : Clock
+    input reset : UInt<1>
+    input en : UInt<1>
+    output out : UInt<8>
+    inst c of Cons
+    inst p of Prod
+    c.clock <= clock
+    c.reset <= reset
+    p.clock <= clock
+    p.en <= en
+    node n1 = or(p.io.resp.valid, UInt<1>("h0"))
+    c.io.enq.valid <= n1
+    c.io.enq.bits.pc <= UInt<8>("h11")
+    out <= mux(n1, p.io.resp.bits.data, UInt<8>("h0"))
+"""
+
+
+def test_node_chain_forward_reference_through_later_instance(tmp_path):
+    body = func_body(emit(tmp_path, NODE_FWD_FIR), "Top")
+    m = re.search(r"(%[\w]+) = pyc\.or (%[\w]+), (%[\w]+)", body)
+    assert m, body
+    lhs, a, b = m.groups()
+    consts = constants(body)
+    # The literal `UInt<1>("h0")` operand stays a constant; the slot holding
+    # p.io.resp.valid must not.  So at most one operand is constant:
+    assert (a in consts) + (b in consts) <= 1, (
+        f"both or() operands constant -- instance output dropped:\n{body}")
+    # And the real source: an assign from @Prod's result feeds whichever
+    # operand is the pre-created wire.
+    assigns = re.findall(r"pyc\.assign (%[\w]+), (%[\w]+)", body)
+    prod_res = instance_results_of(body, "Prod")
+    fed = {s for s, d in assigns if d in prod_res}
+    assert fed and (a in fed or b in fed), (
+        f"or() operand not fed by @Prod result:\n{body}")
+
+
+def instance_results_of(body: str, callee: str) -> set:
+    m = re.search(rf"^\s*(.+?)\s*=\s*pyc\.instance [^\n]*callee = @{callee}\b",
+                  body, re.M)
+    if not m:
+        return set()
+    return {t.strip() for t in m.group(1).split(",") if t.strip().startswith("%")}
