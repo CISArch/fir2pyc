@@ -91,14 +91,16 @@ def cmd_emit(args: argparse.Namespace) -> int:
             return lower_circuit(circuit, args.module, note=_note,
                                  orphan_width_fallback=(False if args.strict_widths else None),
                                  stub_oversized_mems=args.stub_oversized_mems,
-                                 mem_reg_bank_cap=args.mem_reg_bank_cap)
+                                 mem_reg_bank_cap=args.mem_reg_bank_cap,
+                                 probe_names=args.probe_names)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
         return lower_circuit(circuit, top, note=_note,
                              orphan_width_fallback=(False if args.strict_widths else None),
                              stub_oversized_mems=args.stub_oversized_mems,
-                             mem_reg_bank_cap=args.mem_reg_bank_cap)
+                             mem_reg_bank_cap=args.mem_reg_bank_cap,
+                             probe_names=args.probe_names)
 
     try:
         text = run_with_big_stack(_work)
@@ -147,6 +149,11 @@ def main(argv=None) -> int:
                         "as h10040, 0h1f, 42 or 0b101, and NEW may be a typed "
                         "literal to widen the result, e.g. "
                         'h10040=UInt<32>("h80000000")')
+    p.add_argument("--probe-names", default="",
+                   help="regex over '<Module>.<leaf-path>' — matching wires/"
+                        "regs get pyc.name attrs so pycc exposes them as "
+                        "ProbeRegistry fields (combine with pycc "
+                        "--observe-named=all); empty (default) names nothing")
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "

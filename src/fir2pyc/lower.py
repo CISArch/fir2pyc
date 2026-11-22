@@ -385,7 +385,9 @@ class ModuleLower:
     def __init__(self, circuit: Circuit, mod: Module, symbol: str,
                  note=lambda kind, detail: None,
                  stub_oversized_mems: bool = False,
-                 mem_reg_bank_cap: int = MAX_BANK_DEPTH):
+                 mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                 probe_names: str = ""):
+        self.probe_re = re.compile(probe_names) if probe_names else None
         self.stub_oversized_mems = stub_oversized_mems
         self.mem_reg_bank_cap = mem_reg_bank_cap
         self._mem_op_seq = 0
@@ -443,6 +445,22 @@ class ModuleLower:
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
                       "stubbed_mem": 0}
+
+    # ---------------- named debug probes ----------------
+    def _probe_attr(self, key: str) -> str:
+        """pyc.name attr-dict for leaf `key` when --probe-names selects it.
+
+        pycc's CppEmitter turns every `pyc.name`-carrying value into a
+        ProbeRegistry field (eager with `--observe-named=all`), which is how
+        internal FIRRTL signals become observable without Verilog/waveforms.
+        """
+        if self.probe_re is None:
+            return ""
+        full = f"{self.mod.name}.{key}"
+        if not self.probe_re.search(full):
+            return ""
+        self.stats["probe_named"] = self.stats.get("probe_named", 0) + 1
+        return f' {{pyc.name = "{full}"}}'
 
     # ---------------- leaf registry ----------------
     def leaf(self, root: str, path: str, ftype: FirType, is_input: bool = False) -> Leaf:
@@ -1455,7 +1473,8 @@ class ModuleLower:
             decl = self.env.decls.get(lf.root)
             if isinstance(decl, Wire) and not lf.is_clockish:
                 ssa = self.tmp()
-                self.lines.append(f"  {ssa} = pyc.wire : {lf.pyctype()}")
+                self.lines.append(
+                    f"  {ssa} = pyc.wire{self._probe_attr(key)} : {lf.pyctype()}")
                 self.wire_ssa[key] = ssa
 
     # ---- memories ----------------
@@ -1536,7 +1555,8 @@ class ModuleLower:
                     self.flush_en_extra[key] = enw
                     en = enw
                 self.lines.append(
-                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, {init} : {lf.pyctype()}")
+                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, "
+                    f"{init}{self._probe_attr(key)} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
 
@@ -3529,7 +3549,8 @@ def _plan_reset_variants(base_lowers, make_variant):
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback = None,
                   stub_oversized_mems: bool = False,
-                  mem_reg_bank_cap: int = MAX_BANK_DEPTH) -> str:
+                  mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                  probe_names: str = "") -> str:
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
@@ -3553,7 +3574,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     for name in order:
         ml = ModuleLower(circuit, circuit.modules[name], symbols[name],
                          note=note, stub_oversized_mems=stub_oversized_mems,
-                         mem_reg_bank_cap=mem_reg_bank_cap)
+                         mem_reg_bank_cap=mem_reg_bank_cap,
+                         probe_names=probe_names)
         ml.child_symbols = symbols
         base_lowers.append(ml)
     # bottom-up: infer children first so their bare-port widths are known
@@ -3577,7 +3599,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
         variant_symbols[(name, keys)] = sym
         v = ModuleLower(circuit, mod, sym,
                         note=note, stub_oversized_mems=stub_oversized_mems,
-                        mem_reg_bank_cap=mem_reg_bank_cap)
+                        mem_reg_bank_cap=mem_reg_bank_cap,
+                        probe_names=probe_names)
         v.flush_rst = True
         v.flush_rst_keys = keys
         v.child_symbols = symbols

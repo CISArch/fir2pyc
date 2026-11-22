@@ -460,3 +460,40 @@ def test_bare_wire_absorbs_driver_width(tmp_path):
     ret = re.search(r"return (.*?) :", body)
     assert ret and wire in ret.group(1), body
     assert "trunc" not in body, body
+PROBE_FIR = """
+circuit T :
+  module T :
+    input clock : Clock
+    input reset : UInt<1>
+    input d : UInt<8>
+    output q : UInt<8>
+    wire mid : UInt<8>
+    reg r : UInt<8>, clock with :
+      reset => (reset, UInt<8>("h0"))
+    mid <= d
+    r <= mid
+    q <= r
+"""
+
+
+def test_probe_names_selects_matching_leaves(tmp_path):
+    """--probe-names attaches pyc.name only to regex-selected wires/regs.
+
+    pycc's CppEmitter turns pyc.name-carrying values into ProbeRegistry
+    fields (eager under --observe-named=all), which is the only way to
+    observe module-internal FIRRTL signals without a Verilog/waveform
+    backend.  Names are "<Module>.<leaf-path>" so they stay unique after
+    pycc flattens the hierarchy.
+    """
+    mlir = emit(tmp_path, PROBE_FIR,
+                extra=("--probe-names", r"T\.(r|mid)$"))
+    body = func_body(mlir, "T")
+    assert '{pyc.name = "T.r"}' in body, body
+    assert '{pyc.name = "T.mid"}' in body, body
+    # nothing else gets named
+    assert body.count("pyc.name") == 2, body
+
+
+def test_probe_names_default_off(tmp_path):
+    mlir = emit(tmp_path, PROBE_FIR)
+    assert "pyc.name" not in mlir
