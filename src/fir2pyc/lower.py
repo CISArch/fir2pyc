@@ -750,7 +750,11 @@ class ModuleLower:
                     changed |= propagate_bits(c[1], c[2])
                 elif c[0] == "conn":
                     ka = chain_key(c[1])
-                    if ka is None or nom_width(ka) is not None:
+                    nwa = nom_width(ka) if ka is not None else None
+                    # A width-less decl types as -1, which is not a concrete
+                    # width: only a positive nominal width is authoritative,
+                    # so bare wires absorb their driver's width.
+                    if ka is None or (nwa is not None and nwa >= 1):
                         continue  # concrete LHS width is authoritative
                     wa = width_of(c[2])
                     if wa is not None and wa >= 1 and wa > LB.get(ka, -1):

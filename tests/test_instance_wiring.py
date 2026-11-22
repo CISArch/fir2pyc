@@ -422,3 +422,41 @@ def fed_by_inst(body: str, ssa: str, callee: str) -> bool:
         m = re.search(rf"pyc\.assign {re.escape(ssa)}, (%[\w]+)", body)
         ssa = m.group(1) if m else None
     return False
+
+
+# 8. A bare (width-less) wire must absorb its driver's width, not keep a
+# smaller lower bound pushed by a bits() consumer.
+#
+# Rocket's DMIToTL: `wire addr : UInt; addr <= shl(io.dmi.req.bits.addr, 2)`
+# with a consumer `bits(addr, 1, 1)`.  The conn constraint was skipped
+# because the bare decl's nominal width (-1) counted as "concrete", so addr
+# stayed at the bits()-pushed lower bound of 2 -- every DMI address truncated
+# to 2 bits and the debug module never decoded a register (dmactive never
+# set, DTM boot handshake stalled forever).
+# ---------------------------------------------------------------------------
+
+BARE_WIRE_FIR = """\
+FIRRTL version 1.1.0
+circuit T :
+  module T :
+    input clock : Clock
+    input reset : UInt<1>
+    input a7 : UInt<7>
+    output o : UInt<9>
+    wire addr : UInt
+    addr <= head(cat(a7, UInt<2>("h0")), 9)
+    node lo = bits(addr, 1, 1)
+    o <= addr
+"""
+
+
+def test_bare_wire_absorbs_driver_width(tmp_path):
+    body = func_body(emit(tmp_path, BARE_WIRE_FIR), "T")
+    m = re.search(r"(%[\w]+) = pyc\.wire : i9", body)
+    assert m, body
+    wire = m.group(1)
+    assert f"pyc.assign {wire}," in body, body
+    # the returned o (i9) must read the same wire, not a 2-bit truncation
+    ret = re.search(r"return (.*?) :", body)
+    assert ret and wire in ret.group(1), body
+    assert "trunc" not in body, body
