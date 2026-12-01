@@ -31,6 +31,13 @@ convention of verilog2pyc):
 
 Approximations (each counted via note() and reported):
   - bare `reg` (no reset): %pyc_rst + init 0 (FIRRTL leaves it undefined).
+    A bare reg whose every driver feeds literal 0 (or that has no driver at
+    all) is constant 0 under the x-0 convention and is folded away at emission
+    (`fold_dead_reg` stat) -- the same fold firtool makes; otherwise the
+    netlist keeps a flop with neither a reset nor a defined power-up value.
+    The same fold runs once more after the next/enable expressions have been
+    resolved, so a bare reg whose next value or enable *folds* to constant 0
+    (nodes, refs to folded regs, constant conditions) goes too.
   - regreset whose reset expression is not the primary reset port.
   - reg whose clock expression is not the primary clock port reference.
   - asClock/asAsyncReset-from-data and non-passthrough clockish wires.
@@ -391,6 +398,9 @@ class ModuleLower:
         self.lines: list = []
         self.const_lines: list = []
         self.const_memo: dict = {}
+        self.const_val: dict = {}     # const SSA -> (value, width)
+        self.wire_val: dict = {}      # wire SSA -> assigned value SSA
+        self.reg_next_val: dict = {}  # reg leaf key -> resolved next SSA
         self.tmp_n = 0
         self.wire_ssa: dict = {}        # leaf key -> wire SSA (data wires only)
         self.reg_ssa: dict = {}         # leaf key -> Q SSA
@@ -415,7 +425,7 @@ class ModuleLower:
         self.fixmap: dict = {}
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
-                      "stubbed_mem": 0}
+                      "stubbed_mem": 0, "fold_dead_reg": 0}
 
     # ---------------- leaf registry ----------------
     def leaf(self, root: str, path: str, ftype: FirType, is_input: bool = False) -> Leaf:
@@ -1468,6 +1478,16 @@ class ModuleLower:
                         lf.width = 1
                         lf.is_zw = False
                     continue
+                if r.reset is None and self._next_is_const0(lf):
+                    # x-0 convention (the fold firtool makes too): a reg without
+                    # reset whose every driver feeds literal 0 is 0 at power-up
+                    # and 0 after every load, i.e. it IS constant 0.  Keeping
+                    # `pyc.reg %pyc_rst, en, 0, 0` leaves a flop in the netlist
+                    # that has neither a reset nor a defined power-up value (it
+                    # only reads 0 because simulators zero-initialise).
+                    self.reg_ssa[key] = self._const(0, lf.width)
+                    self.stats["fold_dead_reg"] += 1
+                    continue
                 nw, q = self.tmp(), self.tmp()
                 self.lines.append(f"  {nw} = pyc.wire : {lf.pyctype()}")
                 clk = self._reg_clock(r, root)
@@ -1491,6 +1511,49 @@ class ModuleLower:
                     f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, {init} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
+
+    @staticmethod
+    def _next_is_const0(lf: Leaf) -> bool:
+        """Every driver of the leaf feeds literal 0 -- no driver at all, or
+        `invalidate` (val None, lowered to 0), or a zero literal."""
+        return all(v is None or (v.kind == "lit" and v.value == 0)
+                   for _c, v, _rel in lf.drivers)
+
+    def _bare_const0(self, lf: Leaf, ssa: str) -> bool:
+        """`ssa` is constant 0 of the leaf's width, for a bare reg."""
+        return (self.reg_info[lf.root].reset is None
+                and self._const0_ssa(ssa, lf.width))
+
+    def _const0_ssa(self, ssa, width: int, depth: int = 8) -> bool:
+        """`ssa` denotes constant 0 of `width`, directly or through a short
+        chain of wires whose assigned value is constant 0."""
+        width = max(width, 1)
+        while ssa is not None and ssa not in self.const_val and depth > 0:
+            ssa = self.wire_val.get(ssa)
+            depth -= 1
+        return self.const_val.get(ssa) == (0, width)
+
+    def _fold_reg(self, key, csa: str) -> None:
+        """Replace an already-emitted bare reg by the constant SSA `csa`: drop
+        its pyc.reg / next / enable lines and rewrite every reference to Q.
+        Constants are hoisted to the block top (dominance holds) and every
+        other op is emitted once and referenced by name, so the rewrite is
+        complete; later references resolve through reg_ssa."""
+        q, nw = self.reg_ssa[key], self.reg_next_wire.pop(key)
+        en = self.reg_en_wire.pop(key, None)
+        drop = [f"  {q} = pyc.reg ", f"  {nw} = pyc.wire ",
+                f"  pyc.assign {nw}, "]
+        if en is not None:
+            drop += [f"  {en} = pyc.wire ", f"  pyc.assign {en}, "]
+        pat = re.compile(re.escape(q) + r"\b")
+        self.lines = [pat.sub(csa, ln) if q in ln else ln
+                      for ln in self.lines if not ln.startswith(tuple(drop))]
+        self.reg_ssa[key] = csa
+        for tbl in (self.wire_val, self.reg_next_val):
+            for k, v in tbl.items():
+                if v == q:
+                    tbl[k] = csa
+        self.stats["fold_dead_reg"] += 1
 
     def _reg_clock(self, r: Reg, root: str) -> str:
         clk = self.clock_leaf
@@ -1762,20 +1825,31 @@ class ModuleLower:
         for key in wire_keys:
             lf = self.leaves[key]
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
+            self.wire_val[self.wire_ssa[key]] = ssa
             self.lines.append(
                 f"  pyc.assign {self.wire_ssa[key]}, {ssa} : {lf.pyctype()}")
-        for key, nw in self.reg_next_wire.items():
+        for key, nw in list(self.reg_next_wire.items()):
             lf = self.leaves[key]
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
+            if self._bare_const0(lf, ssa):
+                # the next value folded to constant 0 only after resolving the
+                # driver expressions (nodes, refs to already-folded regs, ...)
+                self._fold_reg(key, ssa)
+                continue
+            self.reg_next_val[key] = ssa
             self.lines.append(f"  pyc.assign {nw}, {ssa} : {lf.pyctype()}")
-        for key, enw in self.reg_en_wire.items():
+        for key, enw in list(self.reg_en_wire.items()):
             lf = self.leaves[key]
             en = None
+            had_cond = False
             for c, _v, _r in lf.drivers:
                 if c is None:
                     continue
+                had_cond = True
                 cs, cw, cs_ = self._resolve_value(c, 1, False)
                 cs, cw, _ = self._extend(cs, cw, cs_, 1, False)
+                if self._const0_ssa(cs, 1):
+                    continue                     # or with 0 is the identity
                 if en is None:
                     en = cs
                 else:
@@ -1783,8 +1857,23 @@ class ModuleLower:
                     self.lines.append(f"  {o} = pyc.or {en}, {cs} : i1, i1 -> i1")
                     en = o
             if en is None:
-                en = self._const(1, 1)
+                en = self._const(1, 1) if not had_cond else self._const(0, 1)
+            if self._const0_ssa(en, 1) and self.reg_info[lf.root].reset is None:
+                # enable folded to 0: never loaded, so a bare reg keeps its
+                # power-up value (0 under x-0) forever
+                self._fold_reg(key, self._const(0, lf.width))
+                continue
             self.lines.append(f"  pyc.assign {enw}, {en} : i1")
+        # a reg folded above may turn a later reg's next value (through a wire
+        # or a direct reference) into constant 0 as well: iterate to a fixed point
+        changed = True
+        while changed:
+            changed = False
+            for key in list(self.reg_next_wire):
+                lf = self.leaves[key]
+                if self._bare_const0(lf, self.reg_next_val[key]):
+                    self._fold_reg(key, self._const(0, lf.width))
+                    changed = True
         self._emit_mem_writes()
 
     def _emit_mem_writes(self) -> None:
@@ -2103,9 +2192,11 @@ class ModuleLower:
                 f"  {ssa} = pyc.concat({hi_ssa}, {lo_ssa}) : "
                 f"(i{hi_width}, i64) -> i{width}")
             self.const_memo[key] = ssa
+            self.const_val[ssa] = key
             return ssa
         ssa = self._const_raw(val, width)
         self.const_memo[key] = ssa
+        self.const_val[ssa] = key
         return ssa
 
     def _const_raw(self, val: int, width: int) -> str:
@@ -2723,6 +2814,23 @@ class ModuleLower:
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
         a, aw, _ = self._extend(a, aw, asg, out, asg)
         b, bw, _ = self._extend(b, bw, bsg, out, bsg)
+        if op in ("and", "or", "xor"):
+            # identity / annihilator of a known constant operand: keeps the
+            # value a dead reg is loaded with visible as a constant
+            ca, cb = self.const_val.get(a), self.const_val.get(b)
+            val = other = None
+            if ca is not None and ca[1] == out:
+                val, other = ca[0], b
+            elif cb is not None and cb[1] == out:
+                val, other = cb[0], a
+            ones = (1 << out) - 1
+            res = None
+            if val == 0:                       # and: annihilator, or/xor: identity
+                res = self._const(0, out) if op == "and" else other
+            elif val == ones and op != "xor":  # and: identity, or: annihilator
+                res = other if op == "and" else self._const(ones, out)
+            if res is not None:
+                return self._extend(res, out, s, w, signed)
         ssa = self.tmp()
         self.lines.append(
             f"  {ssa} = pyc.{op} {a}, {b} : i{out}, i{out} -> i{out}")
@@ -2744,6 +2852,20 @@ class ModuleLower:
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
         a, _aw3, _ = self._extend(a, aw, asg, out, asg)
         b, _bw3, _ = self._extend(b, bw, bsg, out, bsg)
+        ca, cb = self.const_val.get(a), self.const_val.get(b)
+        res = None
+        if a == b:                             # a value equals itself
+            res = op in ("eq", "leq", "geq")
+        elif ca is not None and cb is not None and ca[1] == out == cb[1]:
+            va, vb = ca[0], cb[0]
+            if s and (va >> (out - 1)) & 1:   # two's complement (out == 1: sign bit only)
+                va -= 1 << out
+            if s and (vb >> (out - 1)) & 1:
+                vb -= 1 << out
+            res = {"eq": va == vb, "neq": va != vb, "lt": va < vb,
+                   "leq": va <= vb, "gt": va > vb, "geq": va >= vb}[op]
+        if res is not None:
+            return self._extend(self._const(int(res), 1), 1, False, w, signed)
         if op == "eq":
             ssa = self.tmp()
             self.lines.append(f"  {ssa} = pyc.eq {a}, {b} : i{out}, i{out} -> i1")
@@ -2816,6 +2938,8 @@ class ModuleLower:
 
     # ---------------- emit helpers ----------------
     def _emit_mux(self, sel: str, a: str, b: str, width: int) -> str:
+        if a == b:  # identical arms: the select cannot matter
+            return a
         ssa = self.tmp()
         self.lines.append(
             f"  {ssa} = pyc.mux {sel}, {a}, {b} : i1, i{width}, i{width} -> i{width}")
@@ -2829,6 +2953,14 @@ class ModuleLower:
             return self._const(0, max(to_w, 1)), max(to_w, 1), False
         if from_w == to_w:
             return ssa, to_w, from_s
+        cv = self.const_val.get(ssa)
+        if cv is not None and to_w >= 1 and cv[1] == from_w:
+            # extending/truncating a known constant is still a constant (lets
+            # zero-extended / sign-extended literals fold dead regs away)
+            val = cv[0]
+            if from_s and (val >> (from_w - 1)) & 1:
+                val -= 1 << from_w
+            return self._const(val, to_w), to_w, from_s
         if to_w > from_w:
             if from_s and from_w % 64 == 0:
                 # pyc::cpp::sext<Out,In> with InWidth % 64 == 0 clobbers the
