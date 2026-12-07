@@ -85,3 +85,20 @@ def test_ext_clock_output_is_preserved(tmp_path):
     first = line.split("pyc.instance ", 1)[1].split(",", 1)[0].strip()
     assert first.startswith("%"), line
     assert first != "%arg0", line
+
+
+def test_stub_extmodules_bypass(tmp_path):
+    fir = tmp_path / "dut.fir"
+    fir.write_text(FIR)
+    out = tmp_path / "dut.mlir"
+    proc = subprocess.run(
+        [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
+         "--stub-extmodules", "-o", str(out)],
+        capture_output=True, text=True,
+        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    assert "pyc.ext_module" not in text
+    assert "callee = @SimDTM" not in text
+    assert "pyc.constant" in text
