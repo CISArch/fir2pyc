@@ -1,12 +1,12 @@
 # fir2pyc 输入样例
 
-三个 `.fir` 文件，从"最小可读"到"真实整芯片"，用来看输入长什么样、以及 fir2pyc 把它变成什么。
+两个仓库内 .fir 文件，外加一个外部生成的全芯片输入，用来看输入长什么样、以及 fir2pyc 把它变成什么。
 
 | 文件 | 规模 | 用途 |
 |------|------|------|
 | `demo.fir` | 46 行 / 2 模块 | 手写注释版，覆盖 reg/when/bits/cat/mux/inst 等核心语法，最适合入门阅读 |
 | `rocket_intxbar.fir` | 19 行 / 1 模块 | 从真实 Rocket FIRRTL 里抽出的最小模块（`IntXbar`），可看到 Chisel 生成的原始形态（`is invalid`、`@[...]` 源码位置、bundle 端口） |
-| `~/temp/fir/rocket_TestHarness_DefaultConfig.fir` | **275,367 行 / 22 MB / 553 模块** | 真实 `freechips.rocketchip.system.DefaultConfig` 全芯片（含 Rocket 核 + L1/L2 + TileLink 互连 + Debug Module + BootROM）。gz 压缩后 2.2 MB |
+| rocket_TestHarness_DefaultConfig.fir（外部，不入库） | **275,367 行 / 22 MB / 553 模块** | 真实 freechips.rocketchip.system.DefaultConfig 全芯片（含 Rocket 核 + L1/L2 + TileLink 互连 + Debug Module + BootROM）。gz 压缩后 2.2 MB |
 
 ## 快速查看
 
@@ -24,10 +24,8 @@ cat /tmp/demo.mlir
 PYTHONPATH=src python3 -m fir2pyc.cli emit examples/rocket_intxbar.fir --top IntXbar -o /tmp/ix.mlir
 cat /tmp/ix.mlir
 
-# 4) 全芯片（emit 约 5 分钟，产出 ~1.3M 行 MLIR）
-PYTHONPATH=src python3 -m fir2pyc.cli emit \
-  ~/temp/fir/rocket_TestHarness_DefaultConfig.fir \
-  --top TestHarness -o /tmp/rk.mlir
+# 4) 全芯片（需要外部生成的 .fir；emit 约 5 分钟，产出 ~1.3M 行 MLIR）
+PYTHONPATH=src python3 -m fir2pyc.cli emit "$ROCKET_FIR" --top TestHarness -o /tmp/rk.mlir
 ```
 
 ## 这些 .fir 是怎么来的
