@@ -56,15 +56,37 @@ def cmd_parse(args: argparse.Namespace) -> int:
 
 
 def cmd_emit(args: argparse.Namespace) -> int:
-    from .fir_parser import parse_fir_file
+    from .fir_parser import parse_fir, parse_fir_file
+    from .literal_rewrite import (LiteralRewriteError, parse_rules,
+                                  rewrite_literals)
     from .lower import lower_circuit, reachable_modules
 
     class _TopNotFound(Exception):
         pass
 
+    try:
+        rules = parse_rules(getattr(args, "rewrite_literal", None) or [])
+    except LiteralRewriteError as exc:
+        print(f"fir2pyc: error: {exc}", file=sys.stderr)
+        return 2
+
+    def _parse_input():
+        # Literal rewrites happen on the in-memory source text, so the input
+        # file is untouched and the no-flag path is unchanged.
+        if not rules:
+            return parse_fir_file(args.fir)
+        with open(args.fir, encoding="utf-8") as f:
+            text = f.read()
+        text = rewrite_literals(text, rules, warn=lambda m: _note("warn", m))
+        for rule in rules:
+            if not rule.hits:
+                _note("warn", f"--rewrite-literal: no literal matching "
+                              f"{rule.old_text!r} in {args.fir}")
+        return parse_fir(text, source_name=args.fir)
+
     def _work() -> str:
         # Whole emit flow (parse + lowering) runs on the big-stack thread.
-        circuit = parse_fir_file(args.fir)
+        circuit = _parse_input()
         if args.module:
             return lower_circuit(circuit, args.module, note=_note,
                                  orphan_width_fallback=(False if args.strict_widths else None),
@@ -118,6 +140,13 @@ def main(argv=None) -> int:
     p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
                    help="depth (entries) below which memories become "
                         "register banks; deeper ones become pyc.byte_mem")
+    p.add_argument("--rewrite-literal", action="append", default=[],
+                   metavar="OLD=NEW",
+                   help="replace whole literal tokens in the input .fir "
+                        "before parsing (repeatable); OLD/NEW are literals such "
+                        "as h10040, 0h1f, 42 or 0b101, and NEW may be a typed "
+                        "literal to widen the result, e.g. "
+                        'h10040=UInt<32>("h80000000")')
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "
