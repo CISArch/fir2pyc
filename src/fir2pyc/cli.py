@@ -103,7 +103,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                                  orphan_width_fallback=(False if args.strict_widths else None),
                                  stub_oversized_mems=args.stub_oversized_mems,
                                  mem_reg_bank_cap=args.mem_reg_bank_cap,
-                                 probe_names=args.probe_names)
+                                 probe_names=args.probe_names,
+                                 stub_extmodules=args.stub_extmodules)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
@@ -111,7 +112,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                              orphan_width_fallback=(False if args.strict_widths else None),
                              stub_oversized_mems=args.stub_oversized_mems,
                              mem_reg_bank_cap=args.mem_reg_bank_cap,
-                             probe_names=args.probe_names)
+                             probe_names=args.probe_names,
+                             stub_extmodules=args.stub_extmodules)
 
     try:
         text = run_with_big_stack(_work)
@@ -148,6 +150,8 @@ def main(argv=None) -> int:
     p.add_argument("--module", help="lower a single module standalone")
     p.add_argument("--strict-widths", action="store_true",
                    help="error on unresolved widths instead of defaulting to 1")
+    p.add_argument("--stub-extmodules", action="store_true",
+                   help="emit constant stubs for FIRRTL extmodules (bypass black boxes)")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
