@@ -101,16 +101,20 @@ circuit Top :
 def test_connect_before_inst_declaration(tmp_path):
     body = func_body(emit(tmp_path, CYCLE_FIR), "Top")
 
-    # Both instances keep their single input: two `pyc.wire`s break the cycle
-    # and are driven afterwards by `pyc.assign`.  (Instance *outputs* are now
-    # also published through pre-created wires -- see
-    # test_node_chain_forward_reference_through_later_instance -- so wire and
-    # assign counts are lower bounds, not exact.)
+    # Both instances keep their single input.  The cycle cannot be expressed
+    # in SSA, so exactly one edge is broken by a wire driven afterwards.
     insts = re.findall(r"= pyc\.instance .*callee = @(?:Mem|Ldut)", body)
     assert len(insts) == 2, body
     assert body.count("pyc.instance") == 2
-    assert body.count("pyc.wire") >= 2
-    assert body.count("pyc.assign") >= 2
+    assert body.count("pyc.wire") >= 1
+    assert body.count("pyc.assign") >= 1
+    # Neither input may fall back to constant 0: each one carries the other
+    # instance's result, directly or through the cycle wire.
+    for name, src in (("mem", "Ldut"), ("ldut", "Mem")):
+        line = next(ln for ln in body.splitlines()
+                    if "pyc.instance" in ln and f'name = "{name}"' in ln)
+        arg = instance_data_arg(line)
+        assert fed_by_inst(body, arg, src), line
     # No instance may gain an extra result (the old bug turned `ldut.in` into
     # an output, giving @Ldut two results and no inputs).
     for name in ("Mem", "Ldut"):
@@ -236,30 +240,19 @@ circuit T :
 
 
 def test_forward_reference_through_vector_index(tmp_path):
-    """A forward reference to an instance output reached through a vector
-    index must be wire-broken, not folded to constant 0.
+    """A vector-indexed forward reference must carry @VecMod's real result.
 
-    The wire-breaking pre-scan spells the source path with `_expr_to_path`,
-    which read the dynamic-subaccess field (`index`) instead of the static
-    one (`idx`).  Every vector-indexed source path therefore came out as
-    `[None]`, never matched a source leaf, and the consuming input silently
-    kept the constant-0 default -- Rocket's PTW `io.requestor[1]` bundle
-    (privilege/status to the frontend) was dropped this way, which made the
-    I-cache treat the fetch as uncacheable and never refill.
+    Every vector-indexed source path used to miss its source leaf during
+    wire-breaking, so the consuming input silently kept the constant-0
+    default; Rocket's PTW `io.requestor[1]` bundle was dropped this way.
     """
     body = func_body(emit(tmp_path, VECIDX_FIR), "T")
-    wires = [ln.split("=")[0].strip() for ln in body.splitlines()
-             if "pyc.wire" in ln]
-    assert wires, body
     consumer = [ln for ln in body.splitlines()
                 if "pyc.instance" in ln and 'name = "a"' in ln]
     assert consumer, body
-    # Every instance output is pre-wired now, so find the wire `a` actually
-    # consumes; it must be assigned (from @VecMod's result), proving the
-    # forward reference carries the real value instead of constant 0.
-    used = [w for w in wires if w in consumer[0]]
-    assert used, consumer[0]
-    assert any(f"pyc.assign {w}," in body for w in used), body
+    # v.out[1] must reach a.in, directly or through a wire -- never 0.
+    assert fed_by_inst(body, instance_data_arg(consumer[0]), "VecMod"), body
+    assert "pyc.constant 0 : i8" not in body, body
 
 
 UNRESET_FIR = """
@@ -358,13 +351,10 @@ def test_node_chain_forward_reference_through_later_instance(tmp_path):
     # p.io.resp.valid must not.  So at most one operand is constant:
     assert (a in consts) + (b in consts) <= 1, (
         f"both or() operands constant -- instance output dropped:\n{body}")
-    # And the real source: an assign from @Prod's result feeds whichever
-    # operand is the pre-created wire.
-    assigns = re.findall(r"pyc\.assign (%[\w]+), (%[\w]+)", body)
-    prod_res = instance_results_of(body, "Prod")
-    fed = {s for s, d in assigns if d in prod_res}
-    assert fed and (a in fed or b in fed), (
-        f"or() operand not fed by @Prod result:\n{body}")
+    # The non-constant operand resolves to @Prod's result, directly or
+    # through a wire.
+    live = [x for x in (a, b) if x not in consts]
+    assert any(fed_by_inst(body, x, "Prod") for x in live), body
 
 
 def instance_results_of(body: str, callee: str) -> set:
@@ -413,3 +403,22 @@ def test_ext_output_forward_reference_is_reported(tmp_path):
     # the ext output itself stays unwired
     assert "pyc.wire" not in func_body(out.read_text(), "T")
 
+
+def instance_data_arg(line: str) -> str:
+    """Data input operand of an emitted `pyc.instance` line: the operands are
+    (inputs..., parent clock, parent reset)."""
+    args = line.split("pyc.instance ", 1)[1].split(" {callee", 1)[0].split(", ")
+    return args[-3]
+
+
+def fed_by_inst(body: str, ssa: str, callee: str) -> bool:
+    """True when `ssa` is, or is assigned from, a result of @callee."""
+    results = instance_results_of(body, callee)
+    seen = set()
+    while ssa and ssa not in seen:
+        if ssa in results:
+            return True
+        seen.add(ssa)
+        m = re.search(rf"pyc\.assign {re.escape(ssa)}, (%[\w]+)", body)
+        ssa = m.group(1) if m else None
+    return False
