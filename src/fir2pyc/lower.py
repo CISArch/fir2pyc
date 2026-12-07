@@ -55,7 +55,7 @@ class LowerError(Exception):
 
 MAX_WIDTH = 16384         # sanity cap (dshl widths can legitimately exceed 4k)
 ORPHAN_FB = False         # module-level orphan width fallback flag
-MAX_BANK_DEPTH = 1024     # register-bank memory limit; beyond -> real byte_mem
+MAX_BANK_DEPTH = 64       # register-bank memory limit; beyond -> real byte_mem
 
 
 class _RealMemCycle(Exception):
