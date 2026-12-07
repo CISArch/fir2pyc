@@ -999,13 +999,16 @@ class ModuleLower:
                 # the declared port type is the authority.  Type unresolved
                 # instance inputs from their own driver evidence (FIRRTL
                 # InferWidths flows the parent connect into the port).
-                try:
-                    dt = self._nav(self.env.types.get(lf.root), lf.path,
-                                   lf.root)
-                    declared = (dt.kind in ("uint", "sint")
-                                and dt.width is not None and dt.width >= 0)
-                except LowerError:
-                    declared = False
+                root_t = self.env.types.get(lf.root)
+                declared = False
+                if root_t is not None:
+                    try:
+                        dt = self._nav(root_t, lf.path, lf.root)
+                        declared = (dt.kind in ("uint", "sint")
+                                    and dt.width is not None
+                                    and dt.width >= 0)
+                    except LowerError:
+                        declared = False
                 if not declared:
                     for _c, v, _r in lf.drivers:
                         if v is None:
@@ -1073,13 +1076,16 @@ class ModuleLower:
                 if lf.path != path or lf.kind not in ("uint", "sint"):
                     continue
                 # An orphan-coerced leaf is still unresolved; check its type.
-                try:
-                    dt = self._nav(self.env.types.get(lf.root), lf.path,
-                                   lf.root)
-                    declared = (dt.kind in ("uint", "sint")
-                                and dt.width is not None and dt.width >= 0)
-                except (LowerError, KeyError):
-                    declared = False
+                root_t = self.env.types.get(lf.root)
+                declared = False
+                if root_t is not None:
+                    try:
+                        dt = self._nav(root_t, lf.path, lf.root)
+                        declared = (dt.kind in ("uint", "sint")
+                                    and dt.width is not None
+                                    and dt.width >= 0)
+                    except (LowerError, KeyError):
+                        declared = False
                 if lf.width < 1 or not declared:
                     lf.width = w
                     lf.is_zw = False
@@ -1931,7 +1937,6 @@ class ModuleLower:
                 elif lf.is_clockish:
                     argvals.append(self._clockish_value(lf))
                 else:
-
                     if not lf.drivers:
                         # No connect ever reached this instance input, so the
                         # edge is silently tied to 0 below.  Surface it: an
@@ -3461,8 +3466,8 @@ class ModuleLower:
         out = max(max(ta.width, 0), max(tb.width, 0), 1)
         a, aw, asg = self._resolve_value(e.args[0], None, None)
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
-        # Size the compare from resolved widths, not declared types.
-        out = max(max(aw or 0, 0), max(bw or 0, 0), 1)
+        # Compare at the wider of declared and resolved operand widths.
+        out = max(out, aw or 0, bw or 0)
         a, _aw3, _ = self._extend(a, aw, asg, out, asg)
         b, _bw3, _ = self._extend(b, bw, bsg, out, bsg)
         if op == "eq":
