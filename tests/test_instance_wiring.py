@@ -390,7 +390,7 @@ circuit T :
 """
 
 
-def test_ext_output_forward_reference_is_reported(tmp_path):
+def test_ext_output_forward_reference_is_wired(tmp_path):
     fir = tmp_path / "dut.fir"
     fir.write_text(EXT_FWD_FIR)
     out = tmp_path / "dut.mlir"
@@ -399,9 +399,14 @@ def test_ext_output_forward_reference_is_reported(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
         capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
-    assert "ext_out_forward_ref" in r.stderr, r.stderr
-    # the ext output itself stays unwired
-    assert "pyc.wire" not in func_body(out.read_text(), "T")
+    text = out.read_text()
+    assert "pyc.ext_module @Ext" in text
+    inst = next(l for l in text.splitlines() if "callee = @Ext" in l)
+    res = inst.split("=", 1)[0].strip()
+    assert f"return {res} : i8" in text
+    # no constant stub and no forwarding wire for the ext output
+    assert "pyc.constant" not in func_body(text, "T")
+    assert "pyc.wire" not in func_body(text, "T")
 
 
 def instance_data_arg(line: str) -> str:
