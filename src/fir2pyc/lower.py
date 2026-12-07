@@ -897,9 +897,35 @@ class ModuleLower:
                     if tv.kind in ("uint", "sint") and tv.width and \
                             tv.width > 0:
                         w = tv.width if w is None else max(w, tv.width)
-            if w is None:
-                w = 1
-            t.width = w
+            # w=None may mean an untyped forward ref; leave widthless for retry.
+            if w is not None:
+                t.width = w
+
+        # Flipped scalar leaves of bundle ports: infer width from their drivers.
+        for lf in self.leaves.values():
+            if lf.is_input or lf.kind not in ("uint", "sint"):
+                continue
+            try:
+                t = self._nav(self.env.types.get(lf.root), lf.path, lf.root)
+            except (LowerError, KeyError):
+                continue
+            if t is None or t.kind not in ("uint", "sint") or t.width >= 0:
+                continue
+            w = None
+            for _c, v, _r in lf.drivers:
+                if v is None:
+                    continue
+                try:
+                    tv = expr_type(v, self.env)
+                except LowerError:
+                    continue
+                if tv is not None and tv.kind in ("uint", "sint") \
+                        and tv.width and tv.width > 0:
+                    w = tv.width if w is None else max(w, tv.width)
+            if w is not None:
+                lf.width = w
+                lf.is_zw = False
+                self._patch_type_width(self.env.types.get(lf.root), lf.path, w)
 
         # sync inferred widths into every leaf (ports included)
         for lf in self.leaves.values():
@@ -963,7 +989,65 @@ class ModuleLower:
         take the consumer leaf width."""
         self.inst_width_hints = {}
         for lf in self.leaves.values():
-            if lf.kind not in ("uint", "sint") or lf.width is None or lf.width < 1:
+
+            if lf.kind not in ("uint", "sint"):
+                continue
+            w = lf.width
+            info = self.inst_info.get(lf.root)
+            if lf.is_input and info is not None and not info["module"].ext:
+                # A widthless child port may have been orphan-coerced to 1;
+                # the declared port type is the authority.  Type unresolved
+                # instance inputs from their own driver evidence (FIRRTL
+                # InferWidths flows the parent connect into the port).
+                root_t = self.env.types.get(lf.root)
+                declared = False
+                if root_t is not None:
+                    try:
+                        dt = self._nav(root_t, lf.path, lf.root)
+                        declared = (dt.kind in ("uint", "sint")
+                                    and dt.width is not None
+                                    and dt.width >= 0)
+                    except LowerError:
+                        declared = False
+                if not declared:
+                    for _c, v, _r in lf.drivers:
+                        if v is None:
+                            continue
+                        try:
+                            tv = expr_type(v, self.env)
+                        except LowerError:
+                            continue
+                        if tv is None:
+                            continue
+                        if tv.kind in ("uint", "sint"):
+                            cand = tv.width if tv.width and tv.width > 0 else None
+                        elif tv.kind == "bundle":
+                            # Bundle bulk connect: descend the residual suffix.
+                            cand = None
+                            segs = _path_segments(lf.path)
+                            for k in range(1, len(segs) + 1):
+                                try:
+                                    st = self._nav(tv, "".join(segs[k:]),
+                                                   lf.root)
+                                except (LowerError, KeyError):
+                                    continue
+                                if st is not None and st.kind in ("uint",
+                                                                  "sint") \
+                                        and st.width is not None \
+                                        and st.width > 0:
+                                    cand = st.width
+                                    break
+                        else:
+                            cand = None
+                        if cand is not None and cand > 0 \
+                                and (w is None or w < 1 or cand > w):
+                            w = cand
+                    if w is not None and w >= 1:
+                        lf.width = w
+                        lf.is_zw = False
+                        self._patch_type_width(self.env.types.get(lf.root),
+                                               lf.path, w)
+            if w is None or w < 1:
                 continue
             w = lf.width
             info = self.inst_info.get(lf.root)
@@ -989,7 +1073,20 @@ class ModuleLower:
             if mname != module_name or w is None or w < 1:
                 continue
             for lf in self.leaves.values():
-                if lf.path == path and lf.kind in ("uint", "sint") and lf.width < 1:
+                if lf.path != path or lf.kind not in ("uint", "sint"):
+                    continue
+                # An orphan-coerced leaf is still unresolved; check its type.
+                root_t = self.env.types.get(lf.root)
+                declared = False
+                if root_t is not None:
+                    try:
+                        dt = self._nav(root_t, lf.path, lf.root)
+                        declared = (dt.kind in ("uint", "sint")
+                                    and dt.width is not None
+                                    and dt.width >= 0)
+                    except (LowerError, KeyError):
+                        declared = False
+                if lf.width < 1 or not declared:
                     lf.width = w
                     lf.is_zw = False
                     self._patch_type_width(self.env.types.get(lf.root),
@@ -1024,6 +1121,10 @@ class ModuleLower:
             return
         cur = t
         segs = _path_segments(path)
+        if not segs:
+            if cur.kind in ("uint", "sint"):
+                cur.width = w
+            return
         for i, seg in enumerate(segs):
             last = i == len(segs) - 1
             if seg.startswith("."):
@@ -2067,7 +2168,9 @@ class ModuleLower:
                 f"  pyc.assign {self.wire_ssa[key]}, {ssa} : {lf.pyctype()}")
         for key, nw in self.reg_next_wire.items():
             lf = self.leaves[key]
-            ssa, _w, _s = self._fold_driver(lf.drivers, lf)
+            # A conditional driver's implicit else holds the current value.
+            base = self.reg_ssa.get(key)
+            ssa, _w, _s = self._fold_driver(lf.drivers, lf, base=base)
             if key in self.flush_reg_keys:
                 # i1-reset variant: reset beats data, so select init
                 fl = self._flush_signal(key)
@@ -2647,7 +2750,7 @@ class ModuleLower:
         self.const_lines.append(f"  {ssa} = pyc.constant {val} : i{width}")
         return ssa
 
-    def _fold_driver(self, drivers, lf: Leaf, path: str = "") -> tuple:
+    def _fold_driver(self, drivers, lf: Leaf, path: str = "", base=None) -> tuple:
         import os as _os
         if _os.environ.get('F2P_TRACE') and lf.width is not None and lf.width <= 0 \
                 and lf.kind in ("uint", "sint"):
@@ -2656,9 +2759,9 @@ class ModuleLower:
             _tb.print_stack()
         if lf.is_clockish:
             return self._clockish_value(lf), 1, False
-        return self._fold_pairs(drivers, lf.width, lf.signed())
+        return self._fold_pairs(drivers, lf.width, lf.signed(), base)
 
-    def _fold_pairs(self, pairs, width: int, signed: bool) -> tuple:
+    def _fold_pairs(self, pairs, width: int, signed: bool, base=None) -> tuple:
         acc = None
         # FIRRTL connect semantics: LAST connect wins.  Pairs are registered
         # in file order, so folding in ORIGINAL order lets later drivers
@@ -2678,8 +2781,12 @@ class ModuleLower:
                 vssa, vw, vs = self._extend(vssa, vw, vs, width, vs)
             cssa = None if cond is None else self._resolve_cond(cond)
             if acc is None:
-                acc = vssa if cssa is None else self._emit_mux(
-                    cssa, vssa, self._const(0, width), width)
+                if base is not None:
+                    acc = base if cssa is None else self._emit_mux(
+                        cssa, vssa, base, width)
+                else:
+                    acc = vssa if cssa is None else self._emit_mux(
+                        cssa, vssa, self._const(0, width), width)
             else:
                 acc = vssa if cssa is None else self._emit_mux(cssa, vssa, acc, width)
         if acc is None:
@@ -3359,6 +3466,8 @@ class ModuleLower:
         out = max(max(ta.width, 0), max(tb.width, 0), 1)
         a, aw, asg = self._resolve_value(e.args[0], None, None)
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
+        # Compare at the wider of declared and resolved operand widths.
+        out = max(out, aw or 0, bw or 0)
         a, _aw3, _ = self._extend(a, aw, asg, out, asg)
         b, _bw3, _ = self._extend(b, bw, bsg, out, bsg)
         if op == "eq":
@@ -3628,7 +3737,7 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
         note("stats", f"flush_rst_variants={len(variant_symbols)}")
 
     hint_map = {}
-    for _round in range(4):
+    for _round in range(8):
         changed = False
         for ml in lowers:
             ml.apply_port_width_hints(hint_map, ml.mod.name)
