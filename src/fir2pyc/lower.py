@@ -408,6 +408,7 @@ class ModuleLower:
         self.memport_info: dict = {}    # port name -> info dict
         self.reg_info: dict = {}        # reg root -> Reg stmt
         self.inst_names_used: set = set()
+        self._ext_fwd_noted: set = set()   # (inst, root, path) already noted
         self.inst_width_hints: dict = {}  # (child module name, path) -> width
         self.arg_names_used: set = set()
         self.clock_leaf: "Leaf | None" = None
@@ -1272,10 +1273,8 @@ class ModuleLower:
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
         self._emit_wires()
         self._emit_mems()
-        # Seed instance-output wires BEFORE regs: a never-reset reg's
-        # init=next fold (and any other pre-instance fold) must already see
-        # them, or references into later-declared instances poison the
-        # expression memo with constant 0.
+        # Before regs: never-reset reg init/next folds already read instance
+        # outputs, so the wires must exist first.
         self._prewire_instance_outputs()
         self._emit_regs()
         self._emit_instances()
@@ -1664,29 +1663,15 @@ class ModuleLower:
         return "".join(parts) if parts else "."
 
     def _prewire_instance_outputs(self) -> None:
-        """Pre-create a pyc.wire for every (non-ext) instance output leaf
-        and seed inst_out_ssa with those wires.
+        """Seed inst_out_ssa with a pyc.wire for every non-ext instance output.
 
-        Instance input operands are folded in declaration order, and a
-        driver cone that references a LATER instance's output through a
-        node/wire chain (Rocket: fq.io.enq.valid <= or(icache.io.resp.valid,
-        ...) with `inst fq` declared before `inst icache`) used to miss
-        inst_out_ssa entirely and silently degrade to constant 0 -- the
-        same dropped-connect failure class the wire-breaking pre-scan
-        addresses, but node-rooted, which that pre-scan cannot see.  Seeding
-        wires up front makes instance outputs resolvable at any point
-        (including reg init/d folds that run before instance emission);
-        each instance op then assigns its results into the wires.
-
-        ext_module outputs are NOT pre-wired: their results are
-        combinationally live on their inputs per Decision 0134/0135, so
-        pre-wiring would close same-tick loops through the black box and
-        trip pyc-check-comb-cycles (Rocket TestHarness: SimDTM <-> ldut
-        debug handshake).  Ext instances keep the historical behaviour:
-        results resolve only after their own emission, and a reference from
-        an earlier site folds to constant 0 (surfaced as the
-        ext_out_forward_ref note) -- benign for Rocket, whose DTM sits idle
-        during boot.
+        Instance outputs must stay readable from any driver cone (reg
+        init/next, nodes, other instances), which declaration-order folding
+        cannot guarantee.  ext outputs are left alone: they are
+        combinationally live on their inputs, so pre-wiring them would close
+        same-tick loops through the black box; reading one before its
+        emission instead folds to 0 and is reported by an
+        ext_out_forward_ref note.
         """
         for iname0, info0 in self.inst_info.items():
             if info0["module"].ext:
@@ -2562,6 +2547,7 @@ class ModuleLower:
                 return out, lf.width, lf.signed()
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
+            self._note_ext_forward_ref(decl, lf)
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
             return ssa, lf.width, lf.signed()
         if isinstance(decl, MemPort):
@@ -2569,6 +2555,20 @@ class ModuleLower:
         if isinstance(decl, MemDecl):
             raise LowerError(f"direct read of memory {root} (use mport)")
         raise LowerError(f"reference {root} of unsupported kind")
+
+    def _note_ext_forward_ref(self, inst, lf: Leaf) -> None:
+        """Report an ext-module output read before its instance was emitted
+        (it folds to 0 because ext outputs are not pre-wired)."""
+        mod = self.circuit.modules.get(inst.module)
+        if mod is None or not mod.ext:
+            return
+        key = (inst.name, lf.root, lf.path)
+        if key in self._ext_fwd_noted:
+            return
+        self._ext_fwd_noted.add(key)
+        self.note("ext_out_forward_ref",
+                  f"{self.mod.name}.{lf.root}{lf.path}: ext output read "
+                  "before emission, folded to 0")
 
     def _agg_value_inst(self, root: str, path: str, t: FirType) -> tuple:
         """Whole-aggregate value of an instance result bundle."""

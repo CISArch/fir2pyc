@@ -373,3 +373,43 @@ def instance_results_of(body: str, callee: str) -> set:
     if not m:
         return set()
     return {t.strip() for t in m.group(1).split(",") if t.strip().startswith("%")}
+
+
+# ---------------------------------------------------------------------------
+# 7. ext outputs are deliberately not pre-wired: they are combinationally live
+# on their inputs, so pre-wiring would close same-tick loops through the black
+# box.  A read before the ext instance is emitted therefore folds to 0, which
+# must not happen silently.
+# ---------------------------------------------------------------------------
+
+EXT_FWD_FIR = """\
+FIRRTL version 1.1.0
+circuit T :
+  extmodule Ext :
+    input i : UInt<8>
+    output o : UInt<8>
+
+  module T :
+    input clock : Clock
+    input reset : UInt<1>
+    input a : UInt<8>
+    output q : UInt<8>
+    q <= e.o
+    inst e of Ext
+    e.i <= a
+"""
+
+
+def test_ext_output_forward_reference_is_reported(tmp_path):
+    fir = tmp_path / "dut.fir"
+    fir.write_text(EXT_FWD_FIR)
+    out = tmp_path / "dut.mlir"
+    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    r = subprocess.run(
+        [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
+        capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "ext_out_forward_ref" in r.stderr, r.stderr
+    # the ext output itself stays unwired
+    assert "pyc.wire" not in func_body(out.read_text(), "T")
+
