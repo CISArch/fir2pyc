@@ -408,6 +408,7 @@ class ModuleLower:
         self.memport_info: dict = {}    # port name -> info dict
         self.reg_info: dict = {}        # reg root -> Reg stmt
         self.inst_names_used: set = set()
+        self._ext_fwd_noted: set = set()   # (inst, root, path) already noted
         self.inst_width_hints: dict = {}  # (child module name, path) -> width
         self.arg_names_used: set = set()
         self.clock_leaf: "Leaf | None" = None
@@ -1272,6 +1273,9 @@ class ModuleLower:
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
         self._emit_wires()
         self._emit_mems()
+        # Before regs: never-reset reg init/next folds already read instance
+        # outputs, so the wires must exist first.
+        self._prewire_instance_outputs()
         self._emit_regs()
         self._emit_instances()
         self._emit_assigns()
@@ -1658,6 +1662,30 @@ class ModuleLower:
             return None
         return "".join(parts) if parts else "."
 
+    def _prewire_instance_outputs(self) -> None:
+        """Seed inst_out_ssa with a pyc.wire for every non-ext instance output.
+
+        Instance outputs must stay readable from any driver cone (reg
+        init/next, nodes, other instances), which declaration-order folding
+        cannot guarantee.  ext outputs are left alone: they are
+        combinationally live on their inputs, so pre-wiring them would close
+        same-tick loops through the black box; reading one before its
+        emission instead folds to 0 and is reported by an
+        ext_out_forward_ref note.
+        """
+        for iname0, info0 in self.inst_info.items():
+            if info0["module"].ext:
+                continue
+            for lf0 in info0["out"]:
+                if lf0.is_clockish:
+                    continue
+                if (lf0.root, lf0.path) in self.inst_out_ssa:
+                    continue
+                w0 = max(lf0.width, 1)
+                wssa0 = self.tmp()
+                self.lines.append(f"  {wssa0} = pyc.wire : i{w0}")
+                self.inst_out_ssa[(lf0.root, lf0.path)] = wssa0
+
     def _emit_instances_single_pass(self) -> None:
         """Single-pass instance emission with wire-breaking for backward
         references.  When instance A's input driver references instance B's
@@ -1722,6 +1750,8 @@ class ModuleLower:
                                             (wssa, src_name, src_lf, w))
                                     break
 
+        self._prewire_instance_outputs()
+
         for iname, info in self.inst_info.items():
             ins, outs = info["in"], info["out"]
             if info["module"].ext:
@@ -1782,7 +1812,14 @@ class ModuleLower:
                 self.lines.append(
                     f"  {', '.join(reslist)} = pyc.instance {args} {callee}{ty}")
                 for lf, ssa in zip(outs, reslist):
-                    self.inst_out_ssa[(lf.root, lf.path)] = ssa
+                    wssa = self.inst_out_ssa.get((lf.root, lf.path))
+                    if wssa is not None and wssa != ssa:
+                        # Phase-0 pre-created wire (see above): publish the
+                        # instance result into it; inst_out_ssa keeps
+                        # pointing at the wire so early folding sites and
+                        # late ones read one and the same value.
+                        self.lines.append(
+                            f"  pyc.assign {wssa}, {ssa} : i{max(lf.width, 1)}")
             else:
                 self.lines.append(
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
@@ -2510,6 +2547,7 @@ class ModuleLower:
                 return out, lf.width, lf.signed()
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
+            self._note_ext_forward_ref(decl, lf)
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
             return ssa, lf.width, lf.signed()
         if isinstance(decl, MemPort):
@@ -2517,6 +2555,20 @@ class ModuleLower:
         if isinstance(decl, MemDecl):
             raise LowerError(f"direct read of memory {root} (use mport)")
         raise LowerError(f"reference {root} of unsupported kind")
+
+    def _note_ext_forward_ref(self, inst, lf: Leaf) -> None:
+        """Report an ext-module output read before its instance was emitted
+        (it folds to 0 because ext outputs are not pre-wired)."""
+        mod = self.circuit.modules.get(inst.module)
+        if mod is None or not mod.ext:
+            return
+        key = (inst.name, lf.root, lf.path)
+        if key in self._ext_fwd_noted:
+            return
+        self._ext_fwd_noted.add(key)
+        self.note("ext_out_forward_ref",
+                  f"{self.mod.name}.{lf.root}{lf.path}: ext output read "
+                  "before emission, folded to 0")
 
     def _agg_value_inst(self, root: str, path: str, t: FirType) -> tuple:
         """Whole-aggregate value of an instance result bundle."""
