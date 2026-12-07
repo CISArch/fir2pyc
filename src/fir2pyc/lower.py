@@ -19,7 +19,11 @@ convention of verilog2pyc):
      is emitted lazily bottom-up with memoization, which guarantees SSA
      dominance by construction.
   4. Memories (cmem/smem) lower to scalar register banks with mux-tree reads;
-     `read` ports register their address first (read latency 1); `infer`
+     `read` ports register their address first (read latency 1) and register
+     their enable too, so the data is 0 in the cycles that follow a disabled
+     read -- firtool's  RW0_rdata = ren_d & ~rmode_d ? Memory[raddr_d] : 'x
+     under the x-0 convention (a held address would replay the last addressed
+     entry instead); `infer`
      (cmem) ports read pre-edge data combinationally.  A mem write port's
      enable is its declaration condition; multiple write ports fold in
      declaration order (later wins on simultaneous hits).
@@ -401,6 +405,8 @@ class ModuleLower:
         self.const_val: dict = {}     # const SSA -> (value, width)
         self.wire_val: dict = {}      # wire SSA -> assigned value SSA
         self.reg_next_val: dict = {}  # reg leaf key -> resolved next SSA
+        self.reg_init_ssa: dict = {}  # reg leaf key -> init SSA (regreset)
+        self.reg_en_val: dict = {}    # reg leaf key -> resolved enable SSA
         self.tmp_n = 0
         self.wire_ssa: dict = {}        # leaf key -> wire SSA (data wires only)
         self.reg_ssa: dict = {}         # leaf key -> Q SSA
@@ -419,6 +425,10 @@ class ModuleLower:
         self.reg_info: dict = {}        # reg root -> Reg stmt
         self.inst_names_used: set = set()
         self.inst_width_hints: dict = {}  # (child module name, path) -> width
+        # port leaf paths (".prv", ".pmp[0].cfg.l", ...) declared bare (`UInt`
+        # without width) -- filled by collect() before any inference patches
+        # the shared FirType objects; only these may take parent hints
+        self.bare_port_paths: set = set()
         self.arg_names_used: set = set()
         self.clock_leaf: "Leaf | None" = None
         self.reset_leaf: "Leaf | None" = None
@@ -462,6 +472,11 @@ class ModuleLower:
             if p.type.kind in ("reset", "asyncreset") and self.reset_leaf is None:
                 self.reset_leaf = self.leaf(p.name, "", p.type, is_input=True)
         for p in self.mod.ports:
+            # snapshot bare-ness BEFORE _infer_widths()/hints patch the types
+            for _pp, pt, _pf in p.type.leaves():
+                if pt.kind in ("uint", "sint") and pt.width is not None \
+                        and pt.width < 0:
+                    self.bare_port_paths.add(_pp)
             self.port_leaves(p)
         self._collect(self.mod.body, None)
         self._infer_widths()
@@ -949,14 +964,33 @@ class ModuleLower:
         take the consumer leaf width."""
         self.inst_width_hints = {}
         for lf in self.leaves.values():
-            if lf.kind not in ("uint", "sint") or lf.width is None or lf.width < 1:
+            if lf.kind not in ("uint", "sint"):
                 continue
             w = lf.width
             info = self.inst_info.get(lf.root)
             if info is not None and lf.is_input and not info["module"].ext:
                 ch = info["module"]
-                self.inst_width_hints[(ch.name,
-                                       _strip_first_seg(lf.path))] = w
+                # A child input port must hold ANY driver's value (FIRRTL
+                # InferWidths connect rule).  When the child port is bare the
+                # leaf width here is still the unresolved placeholder (1), so
+                # seed the hint from the drivers' widths in this parent's
+                # typing instead -- e.g. DCache PMAChecker.io.paddr : UInt
+                # driven by the 34-bit physaddr was wrongly defaulted to 1.
+                for _c, v, _r in lf.drivers:
+                    if v is None:
+                        continue
+                    try:
+                        tv = expr_type(v, self.env)
+                    except LowerError:
+                        continue
+                    if tv.kind in ("uint", "sint") and tv.width and tv.width > 0:
+                        if w is None or tv.width > w:
+                            w = tv.width
+                if w is not None and w >= 1:
+                    self.inst_width_hints[(ch.name,
+                                           _strip_first_seg(lf.path))] = w
+            if w is None or w < 1:
+                continue
             for _c, v, _r in lf.drivers:
                 if v is None:
                     continue
@@ -975,11 +1009,31 @@ class ModuleLower:
             if mname != module_name or w is None or w < 1:
                 continue
             for lf in self.leaves.values():
-                if lf.path == path and lf.kind in ("uint", "sint") and lf.width < 1:
-                    lf.width = w
-                    lf.is_zw = False
-                    self._patch_type_width(self.env.types.get(lf.root),
-                                           lf.path, w)
+                if lf.path != path or lf.kind not in ("uint", "sint"):
+                    continue
+                if lf.path not in self.bare_port_paths:
+                    # Declared width: FIRRTL truncates a wider driver into the
+                    # port, so a parent driver is NOT a lower bound here.  The
+                    # old max() widening turned the 3-bit mpu_priv driving the
+                    # 2-bit PMPChecker prv into prv===M and let every PMP check
+                    # default to "allow" (DCache tlb_port s1_resp.ae_st).
+                    continue
+                # Bare port only (see above): decide on the declared TYPE, not
+                # the leaf -- a bare port's leaf is already the ORPHAN_FB
+                # placeholder (1), so `lf.width < 1` never fires and hints
+                # were silently dropped.  For a bare port a driver in a parent
+                # is a hard lower bound (FIRRTL connect rule), so widen
+                # whenever the type is still narrower than the hint.
+                try:
+                    t = self._nav(self.env.types[lf.root], lf.path, lf.root)
+                except (LowerError, KeyError):
+                    continue
+                if t.kind not in ("uint", "sint") or t.width >= w:
+                    continue
+                lf.width = w
+                lf.is_zw = False
+                self._patch_type_width(self.env.types.get(lf.root),
+                                       lf.path, w)
 
     def default_unresolved_widths(self) -> None:
         """Orphan fallback: bare scalars still unresolved emit width 1
@@ -1118,8 +1172,15 @@ class ModuleLower:
                     continue
                 if isinstance(decl, Wire) and f and path != suffix:
                     # wire-rooted bulk connect: a flipped sub-leaf is
-                    # reverse-flow; forward-driving it fabricates
-                    # combinational cycles (matches evalfir's rule)
+                    # reverse-flow (the LHS leaf drives the RHS leaf), same
+                    # as for port/instance-rooted aggregates below.  Skipping
+                    # it left the RHS leaf undriven when this connect is its
+                    # only source (e.g. `connect nodeOut.a, nodeOut_a_deq`
+                    # leaves nodeOut_a_deq.ready = 0, so tl_out.a.ready never
+                    # sees auto.out.a.ready).
+                    if for_invalidate:
+                        continue
+                    out.append(("rev", self.leaf(rootname, path, t), None, suffix))
                     continue
                 lf = self.leaf(rootname, path, t)
                 try:
@@ -1172,6 +1233,10 @@ class ModuleLower:
                 if t.kind in ("uint", "sint") and t.width == 0:
                     continue
                 if isinstance(decl, Wire) and f and path != f"{suffix}{dyn_tail}{rest_static}":
+                    if for_invalidate:
+                        continue
+                    out.append(("rev", self.leaf(rootname, path, t), None,
+                                f"{suffix}{dyn_tail}{rest_static}"))
                     continue  # wire-rooted flipped sub-leaf: reverse-flow
                 lf = self.leaf(rootname, path, t)
                 try:
@@ -1511,6 +1576,7 @@ class ModuleLower:
                     f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, {init} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
+                self.reg_init_ssa[key] = init
 
     @staticmethod
     def _next_is_const0(lf: Leaf) -> bool:
@@ -1524,6 +1590,32 @@ class ModuleLower:
         return (self.reg_info[lf.root].reset is None
                 and self._const0_ssa(ssa, lf.width))
 
+    def _const_of(self, ssa, depth: int = 8):
+        """(value, width) of `ssa` after following wire hops, else None."""
+        while ssa is not None and ssa not in self.const_val and depth > 0:
+            ssa = self.wire_val.get(ssa)
+            depth -= 1
+        return self.const_val.get(ssa)
+
+    def _rst_const(self, lf: Leaf, key):
+        """A regreset whose next value and init are the same constant C and
+        whose enable is constant 1: `q <= reset ? C : C` loads C on every
+        clock edge, so q IS C from the first edge on (synthesis folds it
+        too; only the power-up cycle could differ, and a 2-state simulator
+        powers up at 0 like the golden flop does).  A conditional-only reg
+        whose enable is not constant 1 holds its power-up value in between
+        and is NOT folded.  Returns (value, width) or None."""
+        if self.reg_info[lf.root].reset is None:
+            return None
+        if key in self.reg_en_wire:
+            if self._const_of(self.reg_en_val.get(key)) != (1, 1):
+                return None
+        elif not lf.drivers:                       # no driver: en = 0, holds
+            return None
+        cv = self._const_of(self.reg_next_val.get(key))
+        iv = self._const_of(self.reg_init_ssa.get(key))
+        return cv if cv is not None and cv == iv and cv[1] == lf.width else None
+
     def _const0_ssa(self, ssa, width: int, depth: int = 8) -> bool:
         """`ssa` denotes constant 0 of `width`, directly or through a short
         chain of wires whose assigned value is constant 0."""
@@ -1534,13 +1626,16 @@ class ModuleLower:
         return self.const_val.get(ssa) == (0, width)
 
     def _fold_reg(self, key, csa: str) -> None:
-        """Replace an already-emitted bare reg by the constant SSA `csa`: drop
-        its pyc.reg / next / enable lines and rewrite every reference to Q.
+        """Replace an already-emitted reg (bare or regreset) by the constant
+        SSA `csa`: drop its pyc.reg / next / enable lines and rewrite every
+        reference to Q.
         Constants are hoisted to the block top (dominance holds) and every
         other op is emitted once and referenced by name, so the rewrite is
         complete; later references resolve through reg_ssa."""
         q, nw = self.reg_ssa[key], self.reg_next_wire.pop(key)
         en = self.reg_en_wire.pop(key, None)
+        self.reg_init_ssa.pop(key, None)
+        self.reg_en_val.pop(key, None)
         drop = [f"  {q} = pyc.reg ", f"  {nw} = pyc.wire ",
                 f"  pyc.assign {nw}, "]
         if en is not None:
@@ -1548,6 +1643,10 @@ class ModuleLower:
         pat = re.compile(re.escape(q) + r"\b")
         self.lines = [pat.sub(csa, ln) if q in ln else ln
                       for ln in self.lines if not ln.startswith(tuple(drop))]
+        # memoised resolutions that returned Q itself are stale now: drop
+        # them so a later _resolve_value / node lookup re-resolves to csa
+        self.val_memo = {k: v for k, v in self.val_memo.items() if v[0] != q}
+        self.node_memo = {k: v for k, v in self.node_memo.items() if v[0] != q}
         self.reg_ssa[key] = csa
         for tbl in (self.wire_val, self.reg_next_val):
             for k, v in tbl.items():
@@ -1863,6 +1962,7 @@ class ModuleLower:
                 # power-up value (0 under x-0) forever
                 self._fold_reg(key, self._const(0, lf.width))
                 continue
+            self.reg_en_val[key] = en
             self.lines.append(f"  pyc.assign {enw}, {en} : i1")
         # a reg folded above may turn a later reg's next value (through a wire
         # or a direct reference) into constant 0 as well: iterate to a fixed point
@@ -1873,6 +1973,11 @@ class ModuleLower:
                 lf = self.leaves[key]
                 if self._bare_const0(lf, self.reg_next_val[key]):
                     self._fold_reg(key, self._const(0, lf.width))
+                    changed = True
+                    continue
+                cv = self._rst_const(lf, key)
+                if cv is not None:                 # regreset: same C every edge
+                    self._fold_reg(key, self._const(cv[0], lf.width))
                     changed = True
         self._emit_mem_writes()
 
@@ -1897,9 +2002,8 @@ class ModuleLower:
                     acc = q
                     for pname, pinfo in wports:
                         en, addr = self._memport_en_addr(pname, pinfo)
-                        data = self._memport_data(pinfo, p, w)
                         hit = self._addr_en_hit(addr, en, i, info["depth"])
-                        acc = self._emit_mux(hit, data, acc, w)
+                        acc = self._memport_field_next(pinfo, p, w, hit, acc)
                     self.lines.append(f"  pyc.assign {nw}, {acc} : i{w}")
 
     def _memport_en_addr(self, pname: str, pinfo: dict) -> tuple:
@@ -1909,6 +2013,34 @@ class ModuleLower:
         abits = idx_width(self.mems[decl.mem]["depth"])
         addr, _w, _s = self._resolve_value(decl.index, abits, False)
         return en, addr
+
+    def _read_en_q(self, en: str, pinfo: dict) -> str:
+        """Delayed enable of a `read` mem port (emitted once per port).
+
+        firtool registers the port enable and leaves the read data undefined
+        while that register is low:
+          RW0_rdata = _RW0_ren_d0 & ~_RW0_rmode_d0 ? Memory[_RW0_raddr_d0] : 'x
+        Under the x-0 convention the 'x is a 0, so a port whose previous cycle
+        did not enable it has to read 0 as well. A mux tree over a held address
+        would instead replay the last addressed entry, an X-derived divergence
+        a cycle-exact SoC compare cannot absorb. _gate_read() applies it."""
+        q_en = pinfo.get("en_q")
+        if q_en is None:
+            nw, q_en = self.tmp(), self.tmp()
+            self.lines.append(f"  {nw} = pyc.wire : i1")
+            self.lines.append(
+                f"  {q_en} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
+                f"{self._const(1, 1)}, {nw}, {self._const(0, 1)} : i1")
+            self.lines.append(f"  pyc.assign {nw}, {en} : i1")
+            pinfo["en_q"] = q_en
+        return q_en
+
+    def _gate_read(self, ssa: str, pinfo: dict, w: int) -> str:
+        """Read data of a `read` port: 0 in the cycles that follow a disabled one."""
+        q_en = pinfo.get("en_q")
+        if q_en is None:  # `infer` port: asynchronous read, always defined
+            return ssa
+        return self._emit_mux(q_en, ssa, self._const(0, w), w)
 
     def _addr_en_hit(self, addr: str, en: str, i: int, depth: int) -> str:
         abits = idx_width(depth)
@@ -1920,11 +2052,30 @@ class ModuleLower:
         return hit
 
     def _memport_data(self, pinfo: dict, field: str, w: int) -> str:
+        """Write data of `field` for a pyc.byte_mem port (OR of its connects is the write valid)."""
         vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
-        use = vals if vals else whole
-        if not use:
+        if not vals:
             return self._const(0, w)
-        ssa, _w, _s = self._fold_pairs(use, w, False)
+        ssa, _w, _s = self._fold_pairs(vals, w, False)
+        return ssa
+
+    def _memport_field_next(self, pinfo: dict, field: str, w: int, hit: str, old: str) -> str:
+        """Next value of one bank entry field under one write port.
+
+        A row-typed memory (e.g. a byte-masked SRAM: `UInt<8>[8]` rows written
+        with `when mask[i] : connect wport[i], data[i]`) updates a field ONLY
+        when that field's own connect condition holds: each conditional connect
+        becomes mux(connect cond & port hit, value, `old`), an unconditional one
+        mux(hit, value, `old`), and a field with no connect on the port is never
+        written by it.  (Folding the connects with the const-0 default used for
+        plain wires and gating the result with the port enable would clear every
+        unmasked field of the addressed entry; the pyc.byte_mem path already
+        derives its write strobes from the connect conditions.)
+        """
+        vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
+        if not vals:
+            return old
+        ssa, _w, _s = self._fold_pairs(vals, w, False, default=old, gate=hit)
         return ssa
 
     # ---- real memories (pyc.byte_mem; contract verified against pyCircuit-dev) ----
@@ -1946,6 +2097,11 @@ class ModuleLower:
     def _or1(self, a: str, b: str) -> str:
         r = self.tmp()
         self.lines.append(f"  {r} = pyc.or {a}, {b} : i1, i1 -> i1")
+        return r
+
+    def _and1(self, a: str, b: str) -> str:
+        r = self.tmp()
+        self.lines.append(f"  {r} = pyc.and {a}, {b} : i1, i1 -> i1")
         return r
 
     def _real_mem_state(self, info: dict, field: str, lw: int) -> dict:
@@ -2034,6 +2190,7 @@ class ModuleLower:
                     f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
                 self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
                 declinfo["addr_q"] = q_addr
+                self._read_en_q(en, declinfo)
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
@@ -2067,6 +2224,7 @@ class ModuleLower:
         ssa = bm
         if st["pad"] != lw:
             ssa, _tw = self._trunc(ssa, st["pad"], lw)
+        ssa = self._gate_read(ssa, declinfo, lw)
         cache[decl.name] = ssa
         return ssa, lw, ls
 
@@ -2215,11 +2373,16 @@ class ModuleLower:
             return self._clockish_value(lf), 1, False
         return self._fold_pairs(drivers, lf.width, lf.signed())
 
-    def _fold_pairs(self, pairs, width: int, signed: bool) -> tuple:
-        acc = None
+    def _fold_pairs(self, pairs, width: int, signed: bool,
+                    default: str | None = None, gate: str | None = None) -> tuple:
+        acc = default
         # FIRRTL connect semantics: LAST connect wins.  Pairs are registered
         # in file order, so folding in ORIGINAL order lets later drivers
         # overwrite earlier ones (default+when pattern works correctly).
+        # `default` = SSA value used while no driver is active (None: const 0,
+        # the x-0 convention of plain wires); `gate` = extra i1 enable ANDed
+        # into every driver's condition (an unconditional driver then becomes
+        # mux(gate, value, acc)).
         for cond, val, rel in pairs:
             if val is None:
                 vssa = self._const(0, width)
@@ -2233,6 +2396,8 @@ class ModuleLower:
                     vssa, vw = z, 1
                 vssa, vw, vs = self._extend(vssa, vw, vs, width, vs)
             cssa = None if cond is None else self._resolve_cond(cond)
+            if gate is not None:
+                cssa = gate if cssa is None else self._and1(cssa, gate)
             if acc is None:
                 acc = vssa if cssa is None else self._emit_mux(
                     cssa, vssa, self._const(0, width), width)
@@ -2569,11 +2734,12 @@ class ModuleLower:
                     f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
                 self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
                 declinfo["addr_q"] = q_addr
+                self._read_en_q(en, declinfo)
             acc = None
             for i, (_nw, q) in enumerate(banks):
                 hit = self._addr_en_hit(q_addr, self._const(1, 1), i, depth)
                 acc = q if acc is None else self._emit_mux(hit, q, acc, lw)
-            return acc, lw, ls
+            return self._gate_read(acc, declinfo, lw), lw, ls
         raise LowerError(f"read of {decl.portkind} mem port {decl.name}")
 
     # ---------------- primitives ----------------
