@@ -12,6 +12,7 @@
 - 直接运行 = 43 笔全量家族实例（OptimizationBarrier×27、TLWidthWidget8×6、LFSR×4、RoundAnyRawFNToRecFN×3、TLBuffer×2、RVCExpander_4）+ **IssueSlot×53 按"前 3 + 每 10 个取 1"采样 8 笔**（`IssueSlot_2/_3/_4/_12/_22/_32/_42/_52`），全部 MATCH，未触发全家族补跑条件。
 - **有效 MATCH 累计 283/285（99.3%）**：直测 MATCH 232 + 家族旁证 MATCH 51（sweep3 遗留 6 + 本轮 IssueSlot 未采样 45）。
 - 例外 2 个（均为既往已知、非本轮新增）：**MISMATCH 1（MemExeUnit_1 `io_agenbits.data`，sweep3 F1）**、**pycc-error 1（BoomIOMSHR state-optimize 管线内失败，sweep2 起持续）**。
+- **[2026-12-07 更新]** 两个例外当日复测均清零：`BoomIOMSHR` PASS（真因是 `eqcheck` 不识别 pycc 对 `reset` 保留字的改名 + 默认 pycc 指向旧构建，见 [fix_20261207.md](fix_20261207.md) §1–2）；`MemExeUnit_1` seed 1/7 均 MATCH（356 输出叶）。下文为 11-13 原始记录，保留不改。
 - **新发现失配家族：无。** 96 个叶子确实全部是已证家族的重复实例（IssueSlot×53、OptimizationBarrier×27、TLWidthWidget8×6、LFSR×4、RoundAnyRawFNToRecFN×3、TLBuffer×2、RVCExpander×1）。
 
 ## 1. 清单与选样方法

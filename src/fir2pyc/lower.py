@@ -390,6 +390,9 @@ class ModuleLower:
                  mem_reg_bank_cap: int = MAX_BANK_DEPTH):
         self.stub_oversized_mems = stub_oversized_mems
         self.mem_reg_bank_cap = mem_reg_bank_cap
+        # (mem_name, field, reason) for every field/memory that was degraded
+        # to a stub; lower_circuit turns these into an error unless allowed.
+        self.stub_details: list = []
         self._mem_op_seq = 0
         self._fb_on = False
         self.circuit = circuit
@@ -1302,15 +1305,22 @@ class ModuleLower:
     def _collect_mem(self, s: MemDecl) -> None:
         if s.depth > self.mem_reg_bank_cap:
             if self.stub_oversized_mems:
+                # _collect_mem runs once per collect pass; count each memory
+                # once (the second pass only re-sees the existing entry).
+                if s.name in self.mems:
+                    return
                 self.stats["stubbed_mem"] = self.stats.get("stubbed_mem", 0) + 1
                 self.note("stubbed_mem",
                           f"{self.mod.name}.{s.name} depth={s.depth}: reads "
                           f"tied 0, writes dropped (--stub-oversized-mems)")
+                self.stub_details.append((s.name, "", "--stub-oversized-mems"))
                 self.mems[s.name] = {"decl": s, "stub": True,
                                      "leaf_types": [], "depth": s.depth}
                 return
             # map to a real pyc.byte_mem (byte-addressed depth, one op per
             # field); unmappable fields degrade to stubs at emission time
+            if s.name in self.mems:
+                return
             self.stats["real_mem"] = self.stats.get("real_mem", 0) + 1
             self.note("real_mem",
                       f"{self.mod.name}.{s.name} depth={s.depth}: "
@@ -2115,6 +2125,25 @@ class ModuleLower:
             st["abw"] = idx_width(info["depth"]) + (nb2 - 1).bit_length()
         return st
 
+    def _real_mem_addr(self, addr: str, abits: int, st: dict) -> str:
+        """Word index -> byte address for one byte_mem field.
+
+        pyc.byte_mem indexes BYTES (rdata is assembled little-endian from the
+        bytes at raddr; waddr is a byte address), and `depth` is emitted in
+        bytes too, so a word index must be scaled by the field's byte stride:
+        byte_addr = word_addr << log2(nb2).  Zero-extending alone is only
+        right for 1-byte fields (nb2 == 1, e.g. AXI4RAM.mem UInt<8>); for a
+        UInt<16> it makes word k alias the upper half of word k/2.
+        """
+        shift = (st["nb2"] - 1).bit_length()
+        if shift == 0:
+            return self._extend(addr, abits, False, st["abw"], False)[0]
+        wide, _w, _s = self._extend(addr, abits, False, st["abw"], False)
+        out = self.tmp()
+        self.lines.append(
+            f"  {out} = pyc.shli {wide} {{amount = {shift}}} : i{st['abw']}")
+        return out
+
     def _real_mem_write_ops(self, info: dict, field: str) -> tuple:
         """(wvalid, waddr, wdata, wstrb) for one field's single write port."""
         s = info["decl"].name
@@ -2140,15 +2169,17 @@ class ModuleLower:
             wv = self._const(0, 1)
         wd = self._memport_data(pi, field, pad)
         addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
-        wa, _w2, _s2 = self._extend(addr, abits, False, abw, False)
+        wa = self._real_mem_addr(addr, abits, st)
         if nb2 == 1:
             ws = wv
         else:
-            wvn, _xw, _xs = self._extend(wv, 1, False, nb2, False)
-            ones = self._const((1 << nb2) - 1, nb2)
-            ws = self.tmp()
-            self.lines.append(
-                f"  {ws} = pyc.and {wvn}, {ones} : i{nb2}, i{nb2} -> i{nb2}")
+            # wvalid (1 bit) -> a full-width write strobe: every byte of the
+            # field is written when the port is enabled.  This must be a
+            # sign-extend (replicates the bit: 1 -> 11..1), NOT a zero-extend
+            # ANDed with all-ones (zext(1) = 00..01, and the AND leaves only
+            # bit 0 set, so only the low byte of a multi-byte field is ever
+            # written and the upper bytes read back as 0).
+            ws, _xw, _xs = self._extend(wv, 1, True, nb2, True)
         return (wv, wa, wd, ws)
 
     def _real_mem_op(self, info: dict, field: str, raddr_b: str) -> str:
@@ -2194,8 +2225,7 @@ class ModuleLower:
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
-        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
-        return raddr
+        return self._real_mem_addr(eaddr, abits, st)
 
     def _real_mem_read(self, info: dict, field: str, lw: int, ls: bool,
                        decl) -> tuple:
@@ -2209,6 +2239,7 @@ class ModuleLower:
             raise LowerError(f"read of {decl.portkind} mem port {decl.name}")
         if st.get("resolving"):
             raise _RealMemCycle("comb read->write cycle")
+        declinfo = self.memport_info[decl.name]
         try:
             raddr_b = self._real_mem_raddr(info, decl, st)
             bm = self._real_mem_op(info, field, raddr_b)
@@ -2220,6 +2251,7 @@ class ModuleLower:
                           f"{self.mod.name}.{info['decl'].name}{field}: "
                           f"byte_mem unsupported ({exc}); reads tied 0, "
                           f"writes dropped")
+                self.stub_details.append((info["decl"].name, field, str(exc)))
             return self._const(0, lw), lw, ls
         ssa = bm
         if st["pad"] != lw:
@@ -2249,6 +2281,7 @@ class ModuleLower:
                 self.note("stubbed_mem",
                           f"{self.mod.name}.{s}{field}: byte_mem unsupported "
                           f"({exc}); reads tied 0, writes dropped")
+                self.stub_details.append((s, field, str(exc)))
 
     # ---- return ----------------
     def _emit_return(self) -> None:
@@ -3210,7 +3243,17 @@ def _insts_in(stmts) -> list:
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback: bool = False,
                   stub_oversized_mems: bool = False,
-                  mem_reg_bank_cap: int = MAX_BANK_DEPTH) -> str:
+                  mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                  allow_stubbed_mems: bool = False) -> str:
+    """Lower `circuit` from `top` to pyc MLIR text.
+
+    Two failure modes degrade silently by default in the lowering itself
+    (a memory field that cannot be mapped to pyc.byte_mem; a module whose
+    emit raises LowerError, replaced by a constant-0 stub).  Unless
+    `allow_stubbed_mems` is set, both are reported here as one LowerError
+    listing every degraded memory/module, so no stubbed model is ever
+    written out without the caller asking for it.
+    """
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
@@ -3338,15 +3381,29 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                     f"}} {{\n" + "\n".join(body_lines) + "\n" + ret_stmt + "\n  }")
             else:
                 lines.append(f"  func.func @{ml.symbol}() attributes {{arg_names = [], result_names = [], pyc.kind = \"module\", pyc.inline = \"false\", pyc.params = \"{{}}\", pyc.base = \"{ml.symbol}\", pyc.struct.metrics = \"{{}}\", pyc.struct.collections = \"[]\"}} {{\n    return\n  }}")
-        for k, v in ml.stats.items():
-            stats_total[k] = stats_total.get(k, 0) + v
+    for k, v in ml.stats.items():
+        stats_total[k] = stats_total.get(k, 0) + v
     lines.append("}  // end of circuit")
-    for ml in lowers:
-        for k, v in ml.stats.items():
-            stats_total[k] = stats_total.get(k, 0) + v
+    # (stats_total was summed a second time here, doubling every counter.)
     for k, v in stats_total.items():
         if v:
             note("stats", f"{k}={v}")
     for mname, msg in emit_errors:
         note("emit_error", f"{mname}: {msg}")
+    if not allow_stubbed_mems:
+        problems = []
+        for ml in lowers:
+            for mem, field, reason in ml.stub_details:
+                if reason == "--stub-oversized-mems":
+                    continue  # explicitly requested by the caller
+                where = f"{ml.mod.name}.{mem}" + (field or "")
+                problems.append(f"{where}: {reason} (reads tied 0, writes dropped)")
+        for mname, msg in emit_errors:
+            problems.append(f"{mname}: emit failed ({msg}); module replaced by a constant-0 stub")
+        if problems:
+            raise LowerError(
+                "refusing to emit a degraded model -- "
+                f"{len(problems)} stubbed object(s); re-run with "
+                "--allow-stubbed-mems to emit anyway:\n  "
+                + "\n  ".join(problems))
     return "\n".join(lines) + "\n"

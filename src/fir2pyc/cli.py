@@ -69,19 +69,27 @@ def cmd_emit(args: argparse.Namespace) -> int:
             return lower_circuit(circuit, args.module, note=_note,
                                  orphan_width_fallback=args.orphan_fallback,
                                  stub_oversized_mems=args.stub_oversized_mems,
-                                 mem_reg_bank_cap=args.mem_reg_bank_cap)
+                                 mem_reg_bank_cap=args.mem_reg_bank_cap,
+                                 allow_stubbed_mems=args.allow_stubbed_mems)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
         return lower_circuit(circuit, top, note=_note,
                              orphan_width_fallback=args.orphan_fallback,
                              stub_oversized_mems=args.stub_oversized_mems,
-                             mem_reg_bank_cap=args.mem_reg_bank_cap)
+                             mem_reg_bank_cap=args.mem_reg_bank_cap,
+                             allow_stubbed_mems=args.allow_stubbed_mems)
 
     try:
         text = run_with_big_stack(_work)
     except _TopNotFound as exc:
         print(f"top module {exc.args[0]!r} not found", file=sys.stderr)
+        return 1
+    except Exception as exc:  # LowerError & friends: report, no traceback
+        from .lower import LowerError
+        if not isinstance(exc, LowerError):
+            raise
+        print(f"error: {exc}", file=sys.stderr)
         return 1
     with open(args.out, "w") as f:
         f.write(text)
@@ -115,6 +123,12 @@ def main(argv=None) -> int:
                    help="default unresolved bare-UInt widths to 1 (unsound)")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
+    p.add_argument("--allow-stubbed-mems", action="store_true",
+                   help="emit even if a memory field could not be mapped to "
+                        "pyc.byte_mem (>=2 write ports, comb read->write "
+                        "cycle) or a module failed to emit; those are "
+                        "replaced by constant-0 stubs. Default: refuse and "
+                        "exit 1, so a degraded model is never written silently")
     p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
                    help="depth (entries) below which memories become "
                         "register banks; deeper ones become pyc.byte_mem")

@@ -111,7 +111,10 @@ python3 -m src.fir2pyc.cli parse <file.fir>
 python3 -m src.fir2pyc.cli emit <file.fir> --module <Mod> -o out.mlir
 pyc-opt out.mlir -o /dev/null
 # 全电路（层级 instance，自底向上推断）
-python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> [--stub-oversized-mems] -o top.mlir
+#   默认：任何存储器/模块降级为 stub 即拒绝并 exit 1
+#   --allow-stubbed-mems  放行（降级对象读恒 0）
+#   --stub-oversized-mems 显式把 >1024 深的存储器整体置 0
+python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> [-o top.mlir]
 # 批量叶子模块 emit+pyc-opt
 python3 tools/masstest.py <file.fir>
 ```
@@ -134,7 +137,19 @@ pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-o
 
 ## 已知边界（v1）
 
-- >1024 深度 SRAM 需 byte_mem/sync_mem 真映射（现 --stub-oversized-mems 读 0）
+- evalfir 等价对拍只覆盖叶子模块：含 `Inst` / `MemDecl` 的模块（BOOM 的
+  `BoomMSHR`、`BoomDuplicatedDataArray`、`L1MetadataArray` 等 5 个）从未对拍，
+  `check` 报 `golden setup failed`（exit 3），既未通过也未失败。
+  见 [docs/fix_20261207.md](docs/fix_20261207.md) §6。
+- byte_mem 只有一个写口：深度 >1024 且有 ≥2 个写口（或组合读写环）的
+  存储器无法映射。`emit` 现在**默认拒绝**（exit 1、不写文件、逐条报出），
+  `--allow-stubbed-mems` 才降级为读 0；模块 emit 失败的常量 0 回退同样纳入。
+  BOOM 整核在新默认下 emit 成功，零降级。
+  见 [docs/fix_20261207.md](docs/fix_20261207.md) §7。
+- >1024 深度 SRAM 走 `pyc.byte_mem`（2026-12-07 修复了地址未按字节缩放、
+  写 strobe 只覆盖低字节两个缺陷，见 `tests/test_byte_mem.py`）；
+  `--stub-oversized-mems` 可整体置 0。
 - 跨模块裸 UInt 宽度同步（CSRFile 实例 io.mcontext 在 BoomCore 中 i-1）
   需全局 InferWidths pass
-- evalfir 等价对拍未接入 cli
+- `cli check` 依赖 pycc 构建：`$PYCC` / `$PYCIRCUIT_ROOT` 指定的版本；
+  11-23 构建在 `BoomIOMSHR` 上仍 `pass pipeline failed`，11-02 构建通过。
