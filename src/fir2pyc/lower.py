@@ -163,6 +163,15 @@ def idx_width(n: int) -> int:
     return max(1, (max(n - 1, 0)).bit_length())
 
 
+def reset_port_name(mod: Module) -> "str | None":
+    """Name of the module's primary reset port (first scalar reset/asyncreset
+    input), or None when the module has no reset-typed port."""
+    for p in mod.ports:
+        if p.direction == "input" and p.type.kind in ("reset", "asyncreset"):
+            return p.name
+    return None
+
+
 def decl_t(decl, env) -> FirType:
     """Port bundle of an instance declaration (parent view)."""
     sub = env.circuit.modules[decl.module]
@@ -414,6 +423,22 @@ class ModuleLower:
         self.arg_names_used: set = set()
         self.clock_leaf: "Leaf | None" = None
         self.reset_leaf: "Leaf | None" = None
+        # i1-reset variant (pyc has no i1 -> !pyc.reset cast): this function
+        # takes its reset port as active-high i1 data and folds the flush into
+        # every register bound to it (d = rst?init:d, en |= rst).
+        self.flush_rst = False
+        self.flush_rst_keys: "frozenset[str]" = frozenset()
+        self.flush_rst_leaves: dict = {}   # leaf key -> i1 reset port
+        self.child_symbols: dict = {}      # module name -> emitted symbol
+        self.variant_symbols: dict = {}    # module name -> i1-reset variant
+        self.inst_variant: dict = {}       # instance name -> call child variant
+        self.inst_i1_reset: set = set()    # instance leaf key -> i1 argument
+        self.flush_reg_keys: set = set()   # leaf key -> reset folded into d/en
+        self.flush_reg_reset: dict = {}    # leaf key -> reset expression
+        self.flush_reg_sig: dict = {}      # leaf key -> resolved i1 flush
+        self.flush_reg_init: dict = {}     # leaf key -> init SSA (mux arm)
+        self.flush_en_base: dict = {}      # leaf key -> un-flushed enable SSA
+        self.flush_en_extra: dict = {}     # leaf key -> enable wire incl. flush
         self.fixmap: dict = {}
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
@@ -530,9 +555,10 @@ class ModuleLower:
                 lf = self.leaf(s.name, f".{p.name}" + path, t,
                                is_input=(base_in != flipped))
                 (ins if lf.is_input else outs).append(lf)
-        self.inst_info[s.name] = {"inst": s, "module": sub,
-                                  "in": ins, "out": outs,
-                                  "symbol": self.child_symbol(sub)}
+        self.inst_info[s.name] = {
+            "inst": s, "module": sub, "in": ins, "out": outs,
+            "symbol": self.child_symbols.get(sub.name,
+                                             self.child_symbol(sub))}
 
     def sync_leaf_widths_from_types(self) -> None:
         """Final pass: re-read each leaf's width from its nav'd type, so
@@ -858,6 +884,24 @@ class ModuleLower:
             if t.kind in ("uint", "sint"):
                 lf.width = t.width
                 lf.is_zw = (t.kind in ("uint", "sint") and t.width == 0)
+
+        # Node types were snapshotted by the initial walk -- i.e. BEFORE the
+        # bare-decl widths patched above.  A node typed from a 32-bit fallback
+        # keeps that stale width forever, and every consumer materialises
+        # through it: Rocket's next-PC `add(asSInt(mem_reg_pc), imm)` was typed
+        # 33 while the pc really is 40 bits, so `tail(...,1)` became
+        # trunc i41->i33 / extract[31:0] / sext i32->i40 and bit31 was
+        # replicated into the PC high byte.  Recompute them now that all
+        # widths are final, in insertion (definition) order.
+        for name, decl in self.env.decls.items():
+            if not isinstance(decl, Node):
+                continue
+            try:
+                t = expr_type(decl.expr, self.env)
+            except LowerError:
+                continue
+            if t is not None:
+                self.env.types[name] = t
 
     def _static_chains(self, e):
         """Yield (root_name, static_path) for every ref-rooted static chain
@@ -1273,6 +1317,7 @@ class ModuleLower:
         if getattr(self, '_emitted', False):
             return self._emit_cached
         self._emitted = True
+        self._setup_flush_rst()
         siginfo = self._signature()
         self.lines.append(self._func_header(siginfo))
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
@@ -1315,6 +1360,28 @@ class ModuleLower:
             self._pyc_clk = lf
         return self._pyc_clk
 
+    def _setup_flush_rst(self) -> None:
+        """Bind the variant's i1 reset ports to the leaves selected at
+        instantiation time (any reset-typed input leaf, bundle members too)."""
+        if not self.flush_rst:
+            return
+        missing = [k for k in self.flush_rst_keys if k not in self.leaves]
+        if missing:
+            raise LowerError(
+                f"{self.mod.name}: i1-reset variant leaves not found: "
+                f"{', '.join(sorted(missing))}")
+        self.flush_rst_leaves = {k: self.leaves[k] for k in self.flush_rst_keys}
+
+    def _is_i1_reset_leaf(self, lf: Leaf) -> bool:
+        return (self.flush_rst
+                and lf.kind in ("reset", "asyncreset")
+                and lf.key() in self.flush_rst_leaves)
+
+    def _sig_type(self, lf: Leaf) -> str:
+        if self._is_i1_reset_leaf(lf):
+            return "i1"
+        return lf.pyctype()
+
     def _signature(self):
         args = []
         for p in self.mod.ports:
@@ -1325,7 +1392,7 @@ class ModuleLower:
         args.append(self.pyc_rst_leaf())
         self.sig_args = args
         self.arg_ssa_map = {lf.leaf_id: f"%arg{i}" for i, lf in enumerate(args)}
-        sig_args = ", ".join(f"%arg{i}: {lf.pyctype()}" for i, lf in enumerate(args))
+        sig_args = ", ".join(f"%arg{i}: {self._sig_type(lf)}" for i, lf in enumerate(args))
         results, rn = [], []
         for p in self.mod.ports:
             for lf in self.port_leaves(p):
@@ -1347,7 +1414,7 @@ class ModuleLower:
     def interface(self) -> dict:
         """JSON-able port interface (after emit())."""
         def desc(lf):
-            return {"name": self._arg_name(lf), "type": lf.pyctype(),
+            return {"name": self._arg_name(lf), "type": self._sig_type(lf),
                     "width": lf.width, "kind": lf.kind,
                     "clock": lf.kind == "clock", "reset": lf.kind in ("reset", "asyncreset"),
                     "tieoff": lf.leaf_id in ("clk", "rst")}
@@ -1457,6 +1524,17 @@ class ModuleLower:
                     # forever (en=1 + undriven D would load const 0 -- e.g.
                     # CSRFile reg_misa losing its reset value after cycle 0)
                     en = self._const(0, 1)
+                if key in self.flush_reg_keys:
+                    # i1-reset variant: en must also fire on the flush.
+                    # Keep the un-flushed enable (const or its own wire) and
+                    # OR the flush in via a separate wire assigned later, so
+                    # a conditional-driver enable wire still gets its
+                    # ordinary assignment in _emit_assigns.
+                    enw = self.tmp()
+                    self.lines.append(f"  {enw} = pyc.wire : i1")
+                    self.flush_en_base[key] = en
+                    self.flush_en_extra[key] = enw
+                    en = enw
                 self.lines.append(
                     f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, {init} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
@@ -1498,6 +1576,19 @@ class ModuleLower:
             except LowerError:
                 return self.rst_arg, self._const(0, lf.width)
         rs = self.reset_leaf
+        if self.flush_rst:
+            net = self._reset_net_ssa(r.reset)
+            if net is not None:
+                return net, self._resolve_init(r.init, lf)
+            # i1 variant: fold the flush into D/EN; the primitive rst arg
+            # only carries the enclosing design reset
+            init = self._resolve_init(r.init, lf)
+            key = lf.key()
+            self.flush_reg_keys.add(key)
+            self.flush_reg_init[key] = init
+            self.flush_reg_reset[key] = r.reset
+            self.stats["flush_rst_reg"] = self.stats.get("flush_rst_reg", 0) + 1
+            return self.rst_arg, init
         if rs is None:
             self.stats["approx_reset"] += 1
             self.note("approx_reset",
@@ -1506,10 +1597,13 @@ class ModuleLower:
         if r.reset.kind == "ref" and r.reset.name == rs.root:
             rst = self._arg_ssa(rs)
         else:
-            self.stats["approx_reset"] += 1
-            self.note("approx_reset",
-                      f"{self.mod.name}.{lf.root}: reset expr {r.reset} -> primary reset")
-            rst = self._arg_ssa(rs)
+            rst = self._reset_net_ssa(r.reset)
+            if rst is None:
+                self.stats["approx_reset"] += 1
+                self.note("approx_reset",
+                          f"{self.mod.name}.{lf.root}: reset expr {r.reset} "
+                          f"-> primary reset")
+                rst = self._arg_ssa(rs)
         return rst, self._resolve_init(r.init, lf)
 
     def _resolve_init(self, e, lf: Leaf) -> str:
@@ -1592,7 +1686,10 @@ class ModuleLower:
             ins, outs = info["in"], info["out"]
             argvals = []
             for lf in ins:
-                if lf.is_clockish:
+                if lf.key() in self.inst_i1_reset:
+                    ssa, _w, _sg = self._fold_pairs(lf.drivers, 1, False)
+                    argvals.append(ssa)
+                elif lf.is_clockish:
                     argvals.append(self._clockish_value(lf))
                 else:
                     # Check if driver references a not-yet-emitted instance
@@ -1621,11 +1718,16 @@ class ModuleLower:
                     else self._arg_ssa(self.pyc_clk_leaf()))
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
-            base_tys = ", ".join(lf.pyctype() for lf in ins)
+            base_tys = ", ".join(
+                "i1" if lf.key() in self.inst_i1_reset else lf.pyctype()
+                for lf in ins)
             tys_in = (base_tys + ", " if base_tys else "") + \
                 "!pyc.clock, !pyc.reset"
             iname_u = self._unique(self._inst_name(iname), self.inst_names_used)
-            callee = f'{{callee = @{info["symbol"]}, name = "{iname_u}"}}'
+            vk = self.inst_variant.get(iname)
+            sym = (self._variant_symbol(info, vk)
+                   if vk else info["symbol"])
+            callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
 
             if outs:
                 reslist = [self.inst_out_ssa[(lf.root, lf.path)] for lf in outs]
@@ -1696,7 +1798,11 @@ class ModuleLower:
                 continue
             argvals = []
             for lf in ins:
-                if lf.is_clockish:
+                if lf.key() in self.inst_i1_reset:
+                    # i1-reset variant: child reset port is active-high data
+                    ssa, _w, _sg = self._fold_pairs(lf.drivers, 1, False)
+                    argvals.append(ssa)
+                elif lf.is_clockish:
                     argvals.append(self._clockish_value(lf))
                 else:
                     if not lf.drivers:
@@ -1716,10 +1822,14 @@ class ModuleLower:
                     else self._arg_ssa(self.pyc_clk_leaf()))
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
-            tys_in = ", ".join([lf.pyctype() for lf in ins] +
-                               ["!pyc.clock", "!pyc.reset"])
+            tys_in = ", ".join(
+                ["i1" if lf.key() in self.inst_i1_reset else lf.pyctype()
+                 for lf in ins] + ["!pyc.clock", "!pyc.reset"])
             iname_u = self._unique(self._inst_name(iname), self.inst_names_used)
-            callee = f'{{callee = @{info["symbol"]}, name = "{iname_u}"}}'
+            vk = self.inst_variant.get(iname)
+            sym = (self._variant_symbol(info, vk)
+                   if vk else info["symbol"])
+            callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
             if outs:
                 reslist = [self.tmp() for _ in outs]
                 res_tys = ", ".join(lf.pyctype() for lf in outs)
@@ -1740,6 +1850,22 @@ class ModuleLower:
             else:
                 self.lines.append(
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
+
+    def _variant_symbol(self, info: dict, keys) -> str:
+        return self.variant_symbols.get((info["module"].name, keys),
+                                        info["symbol"])
+
+    def _inst_variant_keys(self, info: dict) -> "frozenset":
+        """Reset input leaves of the instance that carry real i1 data; the
+        child needs a variant with exactly those leaves converted."""
+        keys = set()
+        for lf in info["in"]:
+            if lf.kind not in ("reset", "asyncreset") or not lf.drivers:
+                continue
+            if self._reset_leaf_net(lf):
+                continue
+            keys.add(lf.path[1:])   # child-side leaf key (root + path)
+        return frozenset(keys)
 
     def _inst_dep_order(self) -> list:
         """Topological order of instance names by inst->inst output
@@ -1911,6 +2037,14 @@ class ModuleLower:
         for key, nw in self.reg_next_wire.items():
             lf = self.leaves[key]
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
+            if key in self.flush_reg_keys:
+                # i1-reset variant: reset beats data, so select init
+                fl = self._flush_signal(key)
+                m = self.tmp()
+                self.lines.append(
+                    f"  {m} = pyc.mux {fl}, {self.flush_reg_init[key]}, {ssa} : "
+                    f"i1, {lf.pyctype()}, {lf.pyctype()} -> {lf.pyctype()}")
+                ssa = m
             self.lines.append(f"  pyc.assign {nw}, {ssa} : {lf.pyctype()}")
         for key, enw in self.reg_en_wire.items():
             lf = self.leaves[key]
@@ -1929,6 +2063,12 @@ class ModuleLower:
             if en is None:
                 en = self._const(1, 1)
             self.lines.append(f"  pyc.assign {enw}, {en} : i1")
+        for key, enw in self.flush_en_extra.items():
+            fl = self._flush_signal(key)
+            o = self.tmp()
+            self.lines.append(
+                f"  {o} = pyc.or {self.flush_en_base[key]}, {fl} : i1, i1 -> i1")
+            self.lines.append(f"  pyc.assign {enw}, {o} : i1")
         self._emit_mem_writes()
 
     def _emit_mem_writes(self) -> None:
@@ -2178,8 +2318,13 @@ class ModuleLower:
             print('CLKV:', self.mod.name, lf.full(), 'kind', lf.kind,
                   'is_input', lf.is_input, 'ndrivers', len(lf.drivers))
         decl = self.env.decls.get(lf.root)
-        if lf.is_input and isinstance(decl, Port):
+        if (lf.is_input and isinstance(decl, Port)
+                and not self._is_i1_reset_leaf(lf)):
             return self._arg_ssa(lf)
+        if lf.kind in ("reset", "asyncreset"):
+            net = self._reset_leaf_ssa(lf)
+            if net is not None:
+                return net
         seen = _seen or set()
         k = lf.key()
         if k in seen:
@@ -2209,6 +2354,8 @@ class ModuleLower:
                     return self._clockish_value(tlf, seen)
         # approximation: primary clock/reset, else the tie-off args
         primary = self.clock_leaf if lf.kind == "clock" else self.reset_leaf
+        if primary is not None and self._is_i1_reset_leaf(primary):
+            primary = None      # converted to data: fall back to the tie-off
         if primary is None:
             tie = self.pyc_clk_leaf() if lf.kind == "clock" else self.pyc_rst_leaf()
             self.stats["approx_clock"] += 1
@@ -2221,6 +2368,219 @@ class ModuleLower:
                   f"{self.mod.name}.{lf.full()}: clockish drivers "
                   f"({len(lf.drivers)}) -> primary {primary.root}")
         return self._arg_ssa(primary)
+
+    # ---------------- reset net classification ----------------
+    def _is_i1_key(self, key: str) -> bool:
+        return key in self.flush_rst_leaves
+
+    def _leaf_at(self, root: str, path: str):
+        """Leaf of a static ref chain (also registers it), or None."""
+        lf = self.leaves.get(root + path)
+        if lf is not None:
+            return lf
+        decl = self.env.decls.get(root)
+        t0 = self.env.types.get(root)
+        if decl is None or t0 is None:
+            return None
+        try:
+            t = self._nav(t0, path, root)
+        except LowerError:
+            return None
+        is_in = isinstance(decl, Inst) or (
+            isinstance(decl, Port) and decl.direction == "input")
+        return self.leaf(root, path, t, is_input=is_in)
+
+    @staticmethod
+    def _peel_ref(e):
+        """(root, static path) for a ref/subfield/subindex chain, else None."""
+        if e.kind == "ref":
+            return e.name, ""
+        if e.kind not in ("subfield", "subindex"):
+            return None
+        parts, cur = [], e
+        while cur.kind in ("subfield", "subindex"):
+            parts.append(("f", cur.name) if cur.kind == "subfield"
+                         else ("i", cur.idx))
+            cur = cur.base
+        if cur.kind != "ref":
+            return None
+        parts.reverse()
+        path = "".join("." + v if k == "f" else f"[{v}]" for k, v in parts)
+        return cur.name, path
+
+    def _reset_leaf_net(self, lf: Leaf, seen=None) -> bool:
+        """True when lf carries a plain reset net (last connect wins)."""
+        if lf.kind not in ("reset", "asyncreset"):
+            return False
+        if self._is_i1_reset_leaf(lf):
+            return False
+        decl = self.env.decls.get(lf.root)
+        if isinstance(decl, Inst) and not lf.is_input:
+            return True       # instance output: a reset source net
+        if lf.is_input and isinstance(decl, Port):
+            return True
+        # last-connect-wins: only an unconditional last driver overrides the
+        # earlier connects, so a plain net is decided by that one alone
+        ds = lf.drivers
+        if not ds:
+            return False
+        cond, val, rel = ds[-1]
+        if cond is not None or val is None:
+            return False
+        return self._reset_expr_net(val, seen, rel or "")
+
+    def _reset_expr_net(self, e, seen=None, rel: str = "") -> bool:
+        """True when a reset/asyncreset-typed expression resolves to a
+        !pyc.reset SSA (as opposed to active-high i1 data).  `rel` is the
+        residual path of a bulk connect (driver record suffix)."""
+        if e is None or e.kind == "lit":
+            return False
+        seen = set() if seen is None else seen
+        k = id(e)
+        if k in seen:
+            return False
+        seen.add(k)
+        ref = self._peel_ref(e)
+        if ref is not None:
+            root, path = ref
+            path += rel or ""
+            if self._is_i1_key(root + path):
+                return False
+            decl = self.env.decls.get(root)
+            if decl is None or isinstance(decl, (MemPort, MemDecl)):
+                return False
+            if isinstance(decl, Port):
+                try:
+                    t = self._nav(decl.type, path, root)
+                except LowerError:
+                    return False
+                if t.kind not in ("reset", "asyncreset"):
+                    return False
+                lf = self.leaves.get(root + path)
+                if lf is None:
+                    return decl.direction == "input"
+                return lf.is_input
+            if isinstance(decl, Node):
+                t0 = self.env.types.get(root)
+                if t0 is None:
+                    return False
+                try:
+                    t = self._nav(t0, path, root)
+                except LowerError:
+                    return False
+                if t.kind not in ("reset", "asyncreset"):
+                    return False
+                return self._reset_expr_net(decl.expr, seen)
+            if isinstance(decl, (Wire, Inst)):
+                lf = self._leaf_at(root, path)
+                if lf is None or lf.kind not in ("reset", "asyncreset"):
+                    return False
+                return self._reset_leaf_net(lf, seen)
+            return False
+        if e.kind == "prim":
+            if rel:
+                return False
+            if e.op == "asAsyncReset" and e.args:
+                return self._reset_expr_net(e.args[0], seen)
+            return False
+        return False
+
+    def _reset_net_ssa(self, e, seen=None, rel: str = ""):
+        """!pyc.reset SSA for a plain reset-net expression, else None."""
+        if e is None or e.kind == "lit":
+            return None
+        seen = set() if seen is None else seen
+        k = id(e)
+        if k in seen:
+            return None
+        seen.add(k)
+        ref = self._peel_ref(e)
+        if ref is not None:
+            root, path = ref
+            path += rel or ""
+            if self._is_i1_key(root + path):
+                return None
+            decl = self.env.decls.get(root)
+            if isinstance(decl, Port):
+                try:
+                    t = self._nav(decl.type, path, root)
+                except LowerError:
+                    return None
+                if t.kind not in ("reset", "asyncreset"):
+                    return None
+                lf = self._leaf_at(root, path)
+                if lf is None or not lf.is_input or self._is_i1_reset_leaf(lf):
+                    return None
+                return self._arg_ssa(lf)
+            if isinstance(decl, (Wire, Inst)):
+                lf = self._leaf_at(root, path)
+                if lf is None or lf.kind not in ("reset", "asyncreset"):
+                    return None
+                ds = lf.drivers
+                if not ds:
+                    return None
+                cond, val, rel2 = ds[-1]
+                if cond is not None or val is None:
+                    return None
+                return self._reset_net_ssa(val, seen, rel2 or "")
+            if isinstance(decl, Node):
+                t0 = self.env.types.get(root)
+                if t0 is None:
+                    return None
+                try:
+                    t = self._nav(t0, path, root)
+                except LowerError:
+                    return None
+                if t.kind not in ("reset", "asyncreset"):
+                    return None
+                return self._reset_net_ssa(decl.expr, seen)
+            return None
+        if e.kind == "prim":
+            if rel:
+                return None
+            if e.op == "asAsyncReset" and e.args:
+                return self._reset_net_ssa(e.args[0], seen)
+        return None
+
+    def _reset_leaf_ssa(self, lf: Leaf):
+        """!pyc.reset SSA carried by a reset leaf, or None when it is not a
+        plain net (i1 data, dynamic expression, unresolved provider)."""
+        if lf.kind not in ("reset", "asyncreset"):
+            return None
+        decl = self.env.decls.get(lf.root)
+        if lf.is_input and isinstance(decl, Port):
+            return None if self._is_i1_reset_leaf(lf) else self._arg_ssa(lf)
+        if isinstance(decl, Inst) and not lf.is_input:
+            return self.inst_out_ssa.get((lf.root, lf.path))
+        ds = lf.drivers
+        if not ds:
+            return None
+        cond, val, rel = ds[-1]
+        if cond is not None or val is None:
+            return None
+        return self._reset_net_ssa(val, rel=rel or "")
+
+    def _flush_signal(self, key: str) -> str:
+        """Resolved i1 flush for a folded register (after instance emission,
+        so reset expressions may read instance outputs)."""
+        sig = self.flush_reg_sig.get(key)
+        if sig is None:
+            sig = self._resolve_reset_data(self.flush_reg_reset[key])
+            self.flush_reg_sig[key] = sig
+        return sig
+
+    def _resolve_reset_data(self, e) -> str:
+        """Active-high i1 view of a reset/asyncreset-typed expression."""
+        if e is None:
+            return self._const(0, 1)
+        if self._reset_expr_net(e):
+            ssa, _w, _sg = self._resolve_value(e, None, None)
+            z = self.tmp()
+            self.lines.append(f"  {z} = pyc.reset_active {ssa} : i1")
+            return z
+        ssa, w, sg = self._resolve_value(e, 1, False)
+        ssa, _w, _ = self._extend(ssa, w, sg, 1, False)
+        return ssa
 
     # ---------------- value resolution (lazy) ----------------
     def tmp(self) -> str:
@@ -2278,7 +2638,8 @@ class ModuleLower:
             else:
                 vssa, vw, vs = self._resolve_value(val, width, signed, rel)
                 vt = expr_type(val, self.env)
-                if vt is not None and vt.kind in ("reset", "asyncreset"):
+                if (vt is not None and vt.kind in ("reset", "asyncreset")
+                        and self._reset_expr_net(val, rel=rel or "")):
                     # reset read as data in a fold: expose the boolean view
                     z = self.tmp()
                     self.lines.append(f"  {z} = pyc.reset_active {vssa} : i1")
@@ -2455,6 +2816,10 @@ class ModuleLower:
             if t.kind in ("bundle", "vector"):
                 return self._agg_value(root, path, t)
             lf = self.leaf(root, path, t)
+            if (isinstance(decl, Wire) and lf.drivers
+                    and lf.kind in ("reset", "asyncreset")
+                    and not self._reset_leaf_net(lf)):
+                return self._fold_pairs(lf.drivers, 1, False)
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
             if lf.is_zw:
@@ -2476,6 +2841,9 @@ class ModuleLower:
                 if lf.is_clockish:
                     return out, 1, False
                 return out, lf.width, lf.signed()
+            if (lf.kind in ("reset", "asyncreset") and lf.drivers
+                    and not self._reset_leaf_net(lf)):
+                return self._fold_pairs(lf.drivers, 1, False)
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
             self._note_ext_forward_ref(decl, lf)
@@ -2748,6 +3116,10 @@ class ModuleLower:
             if t.kind == "reset" or t.kind == "asyncreset":
                 if op == "asSInt":
                     raise LowerError("asSInt on reset unsupported in v1")
+                if not self._reset_expr_net(e.args[0]):
+                    # i1-reset variant: the port already is active-high data
+                    x, xw, xs = self._resolve_value(e.args[0], None, None)
+                    return self._extend(x, xw, xs, w, signed)
                 x, _xw, _xs = self._resolve_value(e.args[0], None, None)
                 ssa = self.tmp()
                 self.lines.append(f"  {ssa} = pyc.reset_active {x} : i1")
@@ -2758,14 +3130,22 @@ class ModuleLower:
             # asSInt reinterprets the bit pattern as signed: any later width
             # growth must SIGN-extend (from_s=True); asUInt zero-extends
             return self._extend(x, xw, op == "asSInt", w, signed)
-        if op in ("asClock", "asAsyncReset"):
-            primary = self.clock_leaf if op == "asClock" else self.reset_leaf
+        if op == "asAsyncReset":
+            t = expr_type(e.args[0], self.env)
+            if t.kind in ("reset", "asyncreset"):
+                # reinterpretation: a reset net stays a net, i1 data stays data
+                x, _xw, _xs = self._resolve_value(e.args[0], None, None)
+                return x, 1, False
+            x, xw, xs = self._resolve_value(e.args[0], None, None)
+            x, _xw, _ = self._extend(x, xw, xs, 1, False)
+            return self._extend(x, 1, False, w, signed)
+        if op == "asClock":
+            primary = self.clock_leaf
             if primary is None:
-                primary = (self.pyc_clk_leaf() if op == "asClock"
-                           else self.pyc_rst_leaf())
+                primary = self.pyc_clk_leaf()
             self.stats["approx_clock"] += 1
             self.note("approx_clock",
-                      f"{self.mod.name}: {op}(data) -> primary {primary.root}")
+                      f"{self.mod.name}: asClock(data) -> primary {primary.root}")
             return self._arg_ssa(primary), 1, False
         if op in ("add", "sub", "mul", "and", "or", "xor", "not"):
             return self._resolve_arith(e, w, signed)
@@ -2783,7 +3163,13 @@ class ModuleLower:
         op = e.op
         t = expr_type(e.args[0], self.env)
         xs = t.kind == "sint"
-        x, xw, _ = self._resolve_value(e.args[0], t.width, xs)
+        # Resolve the operand at its own natural width (w=None) instead of the
+        # declared/inferred type width: for operands typed by a bare `UInt`
+        # the type width falls back to 32, which forced a trunc of the real
+        # value (e.g. tail(add_i41,1) became trunc i41->i33 + i33[31:0] +
+        # sext i32->i40, destroying pc bits 39:32). The final _extend below
+        # still applies the requested result width.
+        x, xw, _ = self._resolve_value(e.args[0], None, xs)
         n = e.consts[0]
         if op == "pad":
             out = max(xw, n)
@@ -2907,6 +3293,20 @@ class ModuleLower:
             out = max(max(ta.width, 0), max(tb.width, 0), 1)
         a, aw, asg = self._resolve_value(e.args[0], None, None)
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
+        # expr_type() reports the 32-bit default for operands declared as bare
+        # `UInt`/`SInt` (no width in the FIRRTL reg/wire decl), while the
+        # materialised SSA is wider -- e.g. `reg mem_reg_pc : UInt` is really 40
+        # bits in Rocket. The type-based width above then yields `out` = 33 for
+        # a 40-bit + 32-bit add, so _extend truncates the pc operand
+        # (trunc<33,40>) and sign-extends the result back (sext<40,32>), which
+        # turns every pc >= 0x8000_0000 into 0xFF80_xxxx. Never let `out` be
+        # narrower than the operands actually resolved to.
+        if op in ("add", "sub"):
+            out = max(out, max(aw, bw) + 1)
+        elif op == "mul":
+            out = max(out, aw + bw)
+        else:
+            out = max(out, aw, bw, 1)
         a, aw, _ = self._extend(a, aw, asg, out, asg)
         b, bw, _ = self._extend(b, bw, bsg, out, bsg)
         ssa = self.tmp()
@@ -3095,6 +3495,37 @@ def _insts_in(stmts) -> list:
     return out
 
 
+def _plan_reset_variants(base_lowers, make_variant):
+    """Close over the functions that need an i1-reset variant.
+
+    An instance needs the child's variant when it drives a child reset port
+    with real 1-bit data instead of a plain reset net.  A variant function
+    hands its own i1 resets down, so the children it instantiates can need
+    variants as well; iterate until the set stabilises.  `make_variant`
+    builds and collects the variant ModuleLower for (module, reset leaves).
+    """
+    queue = list(base_lowers)
+    variants = {}
+    idx = 0
+    while idx < len(queue):
+        ml = queue[idx]
+        idx += 1
+        for info in ml.inst_info.values():
+            sub = info["module"]
+            if sub.ext:
+                continue
+            keys = ml._inst_variant_keys(info)
+            if not keys:
+                continue
+            vk = (sub.name, keys)
+            if vk in variants:
+                continue
+            v = make_variant(sub.name, keys)
+            variants[vk] = v
+            queue.append(v)
+    return variants
+
+
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback = None,
                   stub_oversized_mems: bool = False,
@@ -3118,17 +3549,49 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     global ORPHAN_FB
     ORPHAN_FB = True if orphan_width_fallback is None else orphan_width_fallback
     lowered_any = True
-    lowers = []
+    base_lowers = []
     for name in order:
         ml = ModuleLower(circuit, circuit.modules[name], symbols[name],
                          note=note, stub_oversized_mems=stub_oversized_mems,
                          mem_reg_bank_cap=mem_reg_bank_cap)
-        lowers.append(ml)
+        ml.child_symbols = symbols
+        base_lowers.append(ml)
     # bottom-up: infer children first so their bare-port widths are known
     # before parents resolve instance connections
-    for ml in reversed(lowers):
+    for ml in reversed(base_lowers):
         ml.collect()
         ml._infer_widths()
+
+    variant_symbols = {}
+
+    def _make_variant(name: str, keys) -> ModuleLower:
+        mod = circuit.modules[name]
+        sym = symbols[name] + "_rst_i1"
+        primary = reset_port_name(mod)
+        if not (primary is not None and keys == frozenset({primary})):
+            sym += "_" + "_".join(re.sub(r"[^A-Za-z0-9_]", "_", k)
+                                   for k in sorted(keys))
+        while sym in used_symbols:
+            sym += "_"
+        used_symbols.add(sym)
+        variant_symbols[(name, keys)] = sym
+        v = ModuleLower(circuit, mod, sym,
+                        note=note, stub_oversized_mems=stub_oversized_mems,
+                        mem_reg_bank_cap=mem_reg_bank_cap)
+        v.flush_rst = True
+        v.flush_rst_keys = keys
+        v.child_symbols = symbols
+        v.collect()
+        v._setup_flush_rst()
+        v._infer_widths()
+        return v
+
+    variants = _plan_reset_variants(base_lowers, _make_variant)
+    lowers = base_lowers + list(variants.values())
+    for ml in lowers:
+        ml.variant_symbols = variant_symbols
+    if variant_symbols:
+        note("stats", f"flush_rst_variants={len(variant_symbols)}")
 
     hint_map = {}
     for _round in range(4):
@@ -3161,6 +3624,16 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     # -- re-read the final type width into every leaf
     for ml in lowers:
         ml.sync_leaf_widths_from_types()
+    for ml in lowers:
+        for iname, info in ml.inst_info.items():
+            keys = ml._inst_variant_keys(info)
+            if not keys or (info["module"].name, keys) not in variants:
+                continue
+            ml.inst_variant[iname] = keys
+            for lf in info["in"]:
+                if lf.kind in ("reset", "asyncreset") \
+                        and lf.path[1:] in keys:
+                    ml.inst_i1_reset.add(lf.key())
     stats_total = {}
     emit_errors = []
     for ml in lowers:
@@ -3181,7 +3654,9 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                 a_strs = []
                 for lf in _sa:
                     try:
-                        t = lf.pyctype()
+                        t = ("i1" if ml.flush_rst and lf.path
+                             and lf.path[1:] in ml.flush_rst_keys
+                             else lf.pyctype())
                     except Exception:
                         t = "i1"
                     a_strs.append(f"%arg{len(a_strs)}: {t}")
