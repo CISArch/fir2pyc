@@ -141,6 +141,12 @@ pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-o
   `BoomMSHR`、`BoomDuplicatedDataArray`、`L1MetadataArray` 等 5 个）从未对拍，
   `check` 报 `golden setup failed`（exit 3），既未通过也未失败。
   见 [docs/fix_20261207.md](docs/fix_20261207.md) §6。
+- evalfir 曾对 flip 端口 bundle 的 bulk connect 不建反向驱动（2026-12-07 修复）：
+  TileLink `autoanon`、Arbiter 的 `connect out[0].a, ports_*[0]`、Rocket
+  `connect io.mem, io.requestor[0]` 这四种形态下 golden 恒给 0，与 C++ 模型失配
+  （firtool 仲裁确认 C++ 侧正确）。修复后 285 叶子全量重跑 **285/285 MATCH**；
+  批量工具 `tools/eqsweep.py`，回归 `tests/test_evalfir_flip_ports.py`。
+  见 [docs/fix_20261207.md](docs/fix_20261207.md) §8–9。
 - byte_mem 只有一个写口：深度 >1024 且有 ≥2 个写口（或组合读写环）的
   存储器无法映射。`emit` 现在**默认拒绝**（exit 1、不写文件、逐条报出），
   `--allow-stubbed-mems` 才降级为读 0；模块 emit 失败的常量 0 回退同样纳入。

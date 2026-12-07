@@ -13,6 +13,7 @@
 - **有效 MATCH 累计 283/285（99.3%）**：直测 MATCH 232 + 家族旁证 MATCH 51（sweep3 遗留 6 + 本轮 IssueSlot 未采样 45）。
 - 例外 2 个（均为既往已知、非本轮新增）：**MISMATCH 1（MemExeUnit_1 `io_agenbits.data`，sweep3 F1）**、**pycc-error 1（BoomIOMSHR state-optimize 管线内失败，sweep2 起持续）**。
 - **[2026-12-07 更新]** 两个例外当日复测均清零：`BoomIOMSHR` PASS（真因是 `eqcheck` 不识别 pycc 对 `reset` 保留字的改名 + 默认 pycc 指向旧构建，见 [fix_20261207.md](fix_20261207.md) §1–2）；`MemExeUnit_1` seed 1/7 均 MATCH（356 输出叶）。下文为 11-13 原始记录，保留不改。
+- **[2026-12-07 全量重跑，285/285 MATCH]** 用 `tools/eqsweep.py` 在当前代码上重跑全部 285 叶子。过程中发现 **evalfir golden 对 flip 端口 bundle 的 bulk connect 不建反向驱动**（11 月起即存在），导致 19 个总线/仲裁模块（`TLWidthWidget8`×6、`TLXbar`×3、`TLBuffer`×3、`TLFIFOFixer`×3、`TLJbar`、`TLInterconnectCoupler`、`AXI4IdIndexer`、`HellaCacheArbiter`）与 C++ 失配——firtool 仲裁确认 **C++ 侧正确、golden 错**。这意味着 **本文档 11 月对这 19 个模块记录的 MATCH 不能作为通过证据**（`HellaCacheArbiter` 尤其是两边都错成 0 的假 MATCH）。golden 修复后 285/285 全 MATCH，详见 [fix_20261207.md](fix_20261207.md) §8–9。
 - **新发现失配家族：无。** 96 个叶子确实全部是已证家族的重复实例（IssueSlot×53、OptimizationBarrier×27、TLWidthWidget8×6、LFSR×4、RoundAnyRawFNToRecFN×3、TLBuffer×2、RVCExpander×1）。
 
 ## 1. 清单与选样方法

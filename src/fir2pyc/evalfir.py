@@ -210,6 +210,7 @@ class ModuleEval:
         self.drv: dict = {}   # (root, path) -> [(cond_expr_or_None, val_expr_or_None)]
         reg_roots = {k[0] for k in self.reg_meta}
         port_names = {p.name for p in self.mod.ports}
+        self._port_names = port_names   # bulk-connect RHS-port test (see below)
         # wires = declared roots that are neither ports, regs, nor nodes
         self._wire_roots = {r for r in self.types
                             if r not in reg_roots and r not in port_names
@@ -258,14 +259,25 @@ class ModuleEval:
             # (only for leaves strictly below the connect base: a direct leaf
             # connect whose LHS is exactly that leaf registers normally) --
             # they keep whatever their own side's connects/invalidate give.
-            wire_flips = ({p: f for p, _t, f in self.types[rootname].leaves()}
+            # `wire_flips` must be the flip of each leaf RELATIVE TO THE
+            # CONNECT BASE (i.e. of the sub-type `_nav` descends to), not the
+            # globally-XORed flip of the wire's whole type.  The reverse-flow
+            # test asks "does this leaf of the LHS bundle flow backwards",
+            # which is a property of the bundle being connected; the outer
+            # flips of the enclosing wire only describe the module's view of
+            # the wire and would invert the answer (e.g. `in[0].d` is itself
+            # a flipped bundle inside `wire in`, so `.valid/.bits` carry
+            # flip=True globally while being plain forward leaves of `d`).
+            wire_flips = ({p[len(base):]: f for p, _t, f in
+                           self._nav(self.types[rootname], base, rootname).leaves(base)}
                           if rootname in self._wire_roots else None)
             for rootname2, path in self._lhs_paths(lhs):
                 if (wire_flips is not None and path != base
-                        and wire_flips.get(path, False)):
+                        and wire_flips.get(path[len(base):], False)):
                     continue
                 self.drv.setdefault((rootname2, path), []).append(
                     (cond, rhs, base))
+            self._collect_flip_ports(lhs, rhs, cond, rootname, base)
             return
         lk = chain[di]
         t = expr_type(lk.base, self._env())
@@ -314,6 +326,78 @@ class ModuleEval:
                 continue
             out.append((rootname, path))
         return out
+
+    def _collect_flip_ports(self, lhs: Expr, rhs, cond, rootname: str,
+                           base: str) -> None:
+        """Drivers implied by the FLIPPED leaves of a port in a bulk connect.
+
+        FIRRTL aggregate connect `connect P, w` drives P's forward leaves from
+        `w`, but P's flipped leaves flow the OTHER way.  With an `output`
+        bundle holding `flip` members (diplomacy's `output auto : { flip
+        anon_in : ... }` and `output auto : { anon_out : ... }`, both wired to
+        plain wires by `connect anonIn, auto.anon_in` / `connect
+        auto.anon_out, anonOut`), that means:
+          connect <port>, <wire>   ->  <wire>.<flip-leaf>  <-  <port>
+          connect <wire>, <port>   ->  <port>.<flip-leaf>  <-  <wire>
+        The forward pass never registers these: for a flipped output-port leaf
+        it records the port as driven by the wire but then reads the leaf
+        straight from the stimulus (an input), and the wire side is skipped as
+        a reverse-flow pseudo-driver.  Result: both sides sat at their
+        `invalidate` value, so the golden disagreed with the lowered model and
+        with firtool on every TileLink `autoanon` bundle."""
+        try:
+            rhs_root, rhs_base = self._lhs_base(rhs)
+        except EvalError:
+            return
+        # Direction C: `connect <wire>, <wire>` -- the LHS bundle's locally
+        # flipped leaves flow backwards into the RHS wire
+        # (Arbiter.scala `connect out[0].a, portsAOI_filtered[0]`:
+        #  portsAOI_filtered[0].ready <- out[0].a.ready).  The forward pass
+        # skips those LHS leaves (reverse-flow), so the RHS leaf would be left
+        # undriven.  Keyed on the LHS's flips RELATIVE TO THE CONNECT BASE.
+        if rootname in self._wire_roots and rhs_root in self._wire_roots:
+            ltype = self._nav(self.types[rootname], base, rootname)
+            for path, _t, flipped in ltype.leaves(base):
+                if path == base or not flipped:
+                    continue
+                rel = path[len(base):]
+                # dbase is the driven (RHS) key's own base so the evaluator
+                # recovers `rel` and appends it to the LHS expression.
+                self.drv.setdefault((rhs_root, rhs_base + rel), []).append(
+                    (cond, lhs, rhs_base))
+            return
+        # Direction A: `connect <port>, <wire>` -> port's flipped leaves are
+        # module INPUTS, the wire is driven:   <wire>.<rel>  <-  <port>
+        if rootname in self._port_names and rhs_root in self._wire_roots:
+            ptype = self.types[rootname]
+            for path, _t, flipped in self._nav(ptype, base, rootname).leaves(base):
+                if path == base or not flipped:
+                    continue
+                rel = path[len(base):]
+                # driven key is the wire: the evaluator appends
+                # `wire_path[len(wbase):]` to the driving port expression.
+                self.drv.setdefault((rhs_root, rhs_base + rel), []).append(
+                    (cond, lhs, rhs_base))
+            return
+        # Direction B: `connect <wire>, <port>` and Direction D:
+        # `connect <port>, <port>` -> the RHS port's flipped leaves are module
+        # OUTPUTS, driven by the LHS side:   <port>.<flip-leaf>  <-  <lhs>
+        # (D is Rocket's `connect io.mem, io.requestor[0]` in
+        # HellaCacheArbiter: a one-statement module whose whole body is a
+        # port-to-port bulk connect.)
+        if rhs_root in self._port_names and (rootname in self._wire_roots
+                                             or rootname in self._port_names):
+            ptype = self.types[rhs_root]
+            for path, _t, flipped in self._nav(ptype, rhs_base, rhs_root).leaves(rhs_base):
+                if path == rhs_base or not flipped:
+                    continue
+                # driven key is the port leaf; the evaluator appends
+                # `port_path[len(dbase):]` to the driving expression, so
+                # dbase is the RHS PORT base: .anon_in.d.bits.opcode minus
+                # .anon_in = .d.bits.opcode, appended to the LHS expression.
+                self.drv.setdefault((rhs_root, path), []).append(
+                    (cond, lhs, rhs_base))
+            return
 
     def _reg_next(self, key) -> int:
         if not hasattr(self, "drv"):
