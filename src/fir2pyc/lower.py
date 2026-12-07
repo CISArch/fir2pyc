@@ -397,6 +397,7 @@ class ModuleLower:
         self.reg_next_wire: dict = {}   # leaf key -> next wire SSA
         self.reg_en_wire: dict = {}     # leaf key -> enable wire SSA
         self.inst_out_ssa: dict = {}    # (root, path) -> SSA from instance
+        self._wire_pending: dict = {}   # (root, path) -> wire awaiting assign
         self.stub_ssa: dict = {}        # leaf key -> stubbed extmodule output
         self.node_memo: dict = {}       # (node name, path) -> (ssa, w, signed)
         self.node_busy: set = set()
@@ -1273,9 +1274,6 @@ class ModuleLower:
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
         self._emit_wires()
         self._emit_mems()
-        # Before regs: never-reset reg init/next folds already read instance
-        # outputs, so the wires must exist first.
-        self._prewire_instance_outputs()
         self._emit_regs()
         self._emit_instances()
         self._emit_assigns()
@@ -1639,130 +1637,44 @@ class ModuleLower:
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
             emitted.add(iname)
 
+    def _prewire_instance_output(self, lf: Leaf) -> str:
+        """Wire an instance output that is read before its instance emits.
 
-    def _expr_to_path(self, e) -> str | None:
-        """Convert a subfield/subindex chain expression to a path string
-        like '.io_axi4.0.aw.ready', or None if not a static ref chain."""
-        parts = []
-        cur = e
-        while cur is not None and cur.kind in ("subfield", "subindex"):
-            if cur.kind == "subfield":
-                parts.insert(0, "." + cur.name)
-            elif cur.kind == "subindex":
-                # `idx` holds a static subindex; `index` is the dynamic
-                # subaccess operand (an Expr) -- reading the latter here made
-                # every vector-indexed source path spell out `[None]`, so the
-                # wire-breaking pre-scan never matched a source leaf.  Any
-                # forward reference through a vector port (Rocket's PTW
-                # `io.requestor[1]`, the tile's TL channel vectors) then
-                # silently degraded to a constant 0.
-                parts.insert(0, f"[{cur.idx}]")
-            cur = cur.base
-        if cur is None or cur.kind != "ref":
-            return None
-        return "".join(parts) if parts else "."
-
-    def _prewire_instance_outputs(self) -> None:
-        """Seed inst_out_ssa with a pyc.wire for every non-ext instance output.
-
-        Instance outputs must stay readable from any driver cone (reg
-        init/next, nodes, other instances), which declaration-order folding
-        cannot guarantee.  ext outputs are left alone: they are
-        combinationally live on their inputs, so pre-wiring them would close
-        same-tick loops through the black box; reading one before its
-        emission instead folds to 0 and is reported by an
-        ext_out_forward_ref note.
+        The wire is created at the first use site so it dominates every
+        reader; when the instance emits it gets assigned from the result.
         """
-        for iname0, info0 in self.inst_info.items():
-            if info0["module"].ext:
-                continue
-            for lf0 in info0["out"]:
-                if lf0.is_clockish:
-                    continue
-                if (lf0.root, lf0.path) in self.inst_out_ssa:
-                    continue
-                w0 = max(lf0.width, 1)
-                wssa0 = self.tmp()
-                self.lines.append(f"  {wssa0} = pyc.wire : i{w0}")
-                self.inst_out_ssa[(lf0.root, lf0.path)] = wssa0
+        ssa = self.tmp()
+        self.lines.append(f"  {ssa} = pyc.wire : i{max(lf.width, 1)}")
+        self.inst_out_ssa[(lf.root, lf.path)] = ssa
+        self._wire_pending[(lf.root, lf.path)] = ssa
+        return ssa
+
+    def _inst_leaf_ssa(self, root: str, path: str) -> "str | None":
+        """SSA for an instance output leaf, creating its wire on demand.
+
+        Returns None for ext-module outputs (never pre-wired) and for paths
+        that are not instance outputs.
+        """
+        ssa = self.inst_out_ssa.get((root, path))
+        if ssa is not None:
+            return ssa
+        info = self.inst_info.get(root)
+        if info is None or info["module"].ext:
+            return None
+        for lf in info["out"]:
+            if lf.path == path and not lf.is_clockish:
+                return self._prewire_instance_output(lf)
+        return None
 
     def _emit_instances_single_pass(self) -> None:
-        """Single-pass instance emission with wire-breaking for backward
-        references.  When instance A's input driver references instance B's
-        output and B hasn't been emitted yet (B comes later in .fir order),
-        create a pyc.wire for A's input and use the wire as the operand.
-        After all instances are emitted, assign the wire from B's output.
-        This breaks circular SSA dominance (e.g. SimAXIMem ↔ ERS)."""
-        deferred_wire_assigns = []  # [(wire_ssa, src_inst_name, src_leaf)]
-        emitted_set = set()
+        """Emit instances in dependency order and publish their outputs.
 
-        # Pre-scan: for each input leaf that references a not-yet-emitted
-        # instance's output, pre-create a wire and record the deferred assign
-        wire_map = {}  # (inst_name, leaf_key) -> wire_ssa
-        for iname, info in self.inst_info.items():
-            if info["module"].ext:
-                continue
-            for lf in info["in"]:
-                for _c, v, _r in lf.drivers:
-                    if v is None:
-                        continue
-                    cur = v
-                    while cur is not None and cur.kind in ("subfield", "subindex", "subaccess"):
-                        cur = cur.base
-                    if cur is not None and cur.kind == "ref" \
-                            and cur.name in self.inst_info \
-                            and cur.name != iname \
-                            and not self.inst_info[cur.name]["module"].ext:
-                        # This input references instance cur.name's output
-                        # Check if cur.name comes AFTER iname in emission order
-                        src_name = cur.name
-                        src_info = self.inst_info[src_name]
-                        # Find the source instance's output leaf
-                        src_path = None
-                        # The driver path is relative to the source instance root
-                        # Reconstruct the full path on the source
-                        # e.g., driver "mem.io_axi4.0.aw.ready" → src_path ".io_axi4.0.aw.ready"
-                        drv_path = self._expr_to_path(v)
-                        if drv_path is not None:
-                            # `v` may name a *bundle* port (`x.auto.tl_out`) whose
-                            # value is the whole aggregate; the source instance
-                            # only holds per-leaf results, so the consuming
-                            # leaf's residual path (`_r`, recorded by
-                            # `_add_driver`) completes it.  Without this the
-                            # match below never fires for bundle-valued bulk
-                            # connects -- e.g. Rocket's tile→sbus TL port had
-                            # all of its `a` channel tied to 0, so the core
-                            # never issued a request and never booted.
-                            src_path = drv_path + _r
-                        else:
-                            src_path = None
-                        if src_path is not None:
-                            # Find matching output leaf on source instance
-                            for src_lf in src_info["out"]:
-                                if src_lf.path == src_path and not src_lf.is_clockish:
-                                    wkey = (iname, lf.key())
-                                    if wkey not in wire_map:
-                                        w = max(src_lf.width, 1)
-                                        wssa = self.tmp()
-                                        self.lines.append(f"  {wssa} = pyc.wire : i{w}")
-                                        wire_map[wkey] = (wssa, w, src_lf.signed())
-                                        deferred_wire_assigns.append(
-                                            (wssa, src_name, src_lf, w))
-                                    break
-
-        # Dependency-ordered emission: an instance whose input drivers
-        # reference another instance's output emits AFTER it, so the consumer
-        # reads the callee's result SSA directly and no prewired wire (and
-        # its wire+assign alias chain) is created.  Cyclic dependencies fall
-        # back to declaration order for the remainder and still get prewires
-        # from _prewire_instance_outputs.  The alias chains from the old
-        # declaration-order emission wrapped register data inputs in layers
-        # of wire indirection that pycc's alias handling (reg-lane d
-        # pointers, probe aliases) mishandled on the full Rocket design --
-        # e.g. Frontend.s2_valid's D cone -- leaving the register stuck at
-        # its init value while the standalone module emit worked perfectly.
+        A consumer's input cone is folded after its provider emitted, so it
+        reads the callee's result SSA directly.  Outputs read earlier (reg
+        init/next folds) or across a dependency cycle get a wire from
+        _prewire_instance_output, assigned right after the instance op.
+        """
         order = self._inst_dep_order()
-        self._prewire_instance_outputs()
 
         for iname in order:
             info = self.inst_info[iname]
@@ -1783,36 +1695,25 @@ class ModuleLower:
                 if lf.is_clockish:
                     argvals.append(self._clockish_value(lf))
                 else:
-                    # Check if this input has a wire map entry
-                    wkey = (iname, lf.key())
-                    if wkey in wire_map:
-                        # Use the pre-created wire, extended to destination width
-                        wssa, src_w, src_sg = wire_map[wkey]
-                        ext_ssa, _w, _s2 = self._extend(
-                            wssa, src_w, src_sg, lf.width, lf.signed())
-                        argvals.append(ext_ssa)
-                    else:
-                        if not lf.drivers:
-                            # No connect ever reached this instance input, so
-                            # the edge is silently tied to 0 below.  Surface it:
-                            # an undriven instance input means a FIRRTL connect
-                            # was dropped, which turns real hardware into a
-                            # constant and is otherwise invisible.
-                            self.stats["undriven_inst_input"] = \
-                                self.stats.get("undriven_inst_input", 0) + 1
-                            self.note("undriven_inst_input",
-                                      f"{self.mod.name}.{iname}{lf.path} "
-                                      f"({lf.width}b)")
-                        ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
-                        ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
-                        argvals.append(ssa)
+                    if not lf.drivers:
+                        # No connect ever reached this instance input, so the
+                        # edge is silently tied to 0 below.  Surface it: an
+                        # undriven instance input means a FIRRTL connect was
+                        # dropped, which turns real hardware into a constant.
+                        self.stats["undriven_inst_input"] = self.stats.get(
+                            "undriven_inst_input", 0) + 1
+                        self.note("undriven_inst_input",
+                                  f"{self.mod.name}.{iname}{lf.path} "
+                                  f"({lf.width}b)")
+                    ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
+                    ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
+                    argvals.append(ssa)
             pclk = (self._arg_ssa(self.clock_leaf) if self.clock_leaf is not None
                     else self._arg_ssa(self.pyc_clk_leaf()))
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
-            base_tys = ", ".join(lf.pyctype() for lf in ins)
-            tys_in = (base_tys + ", " if base_tys else "") + \
-                "!pyc.clock, !pyc.reset"
+            tys_in = ", ".join([lf.pyctype() for lf in ins] +
+                               ["!pyc.clock", "!pyc.reset"])
             iname_u = self._unique(self._inst_name(iname), self.inst_names_used)
             callee = f'{{callee = @{info["symbol"]}, name = "{iname_u}"}}'
             if outs:
@@ -1825,25 +1726,16 @@ class ModuleLower:
                 self.lines.append(
                     f"  {', '.join(reslist)} = pyc.instance {args} {callee}{ty}")
                 for lf, ssa in zip(outs, reslist):
-                    wssa = self.inst_out_ssa.get((lf.root, lf.path))
-                    if wssa is not None and wssa != ssa:
-                        # Phase-0 pre-created wire (see above): publish the
-                        # instance result into it; inst_out_ssa keeps
-                        # pointing at the wire so early folding sites and
-                        # late ones read one and the same value.
+                    # Publish into the wire first if an earlier fold already
+                    # read this output; later readers use the result itself.
+                    wssa = self._wire_pending.pop((lf.root, lf.path), None)
+                    if wssa is not None:
                         self.lines.append(
                             f"  pyc.assign {wssa}, {ssa} : i{max(lf.width, 1)}")
+                    self.inst_out_ssa[(lf.root, lf.path)] = ssa
             else:
                 self.lines.append(
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
-
-        # Deferred wire assignments: drive the pre-created wires from
-        # the providing instance's output SSAs
-        for wssa, src_name, src_lf, w in deferred_wire_assigns:
-            src_ssa = self.inst_out_ssa.get((src_lf.root, src_lf.path))
-            if src_ssa is not None:
-                self.lines.append(
-                    f"  pyc.assign {wssa}, {src_ssa} : i{w}")
 
     def _inst_dep_order(self) -> list:
         """Topological order of instance names by inst->inst output
@@ -2575,7 +2467,7 @@ class ModuleLower:
             if t.kind in ("bundle", "vector"):
                 return self._agg_value_inst(root, path, t)
             lf = self.leaf(root, path, t, is_input=True)
-            out = self.inst_out_ssa.get((lf.root, lf.path))
+            out = self._inst_leaf_ssa(lf.root, lf.path)
             if out is not None:
                 if lf.is_clockish:
                     return out, 1, False
@@ -2618,7 +2510,7 @@ class ModuleLower:
                                      for i in range(tt.size)) if x]
                 parts.reverse()
             else:
-                ssa = self.inst_out_ssa.get((root, p))
+                ssa = self._inst_leaf_ssa(root, p)
                 if ssa is None:
                     raise LowerError(f"instance output leaf {root}{p} missing")
                 return ssa, tt.width, False
