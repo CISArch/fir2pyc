@@ -2239,7 +2239,7 @@ class ModuleLower:
         wv, wa, wd, ws = wops
         bm = self.tmp()
         self.lines.append(
-            f"  {bm} = pyc.byte_mem {self._clock_arg()}, {self.rst_arg}, "
+            f"  {bm} = pyc.byte_mem {self._clock_arg()}, "
             f"{raddr_b}, {wv}, {wa}, {wd}, {ws} "
             f"{{depth = {info['depth'] * st['nb2']}, "
             f"name = \"{self._mem_op_name()}\"}} : "
@@ -3742,9 +3742,6 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
         for k, v in ml.stats.items():
             stats_total[k] = stats_total.get(k, 0) + v
     lines.append("}  // end of circuit")
-    for ml in lowers:
-        for k, v in ml.stats.items():
-            stats_total[k] = stats_total.get(k, 0) + v
     for k, v in stats_total.items():
         if v:
             note("stats", f"{k}={v}")

@@ -341,7 +341,7 @@ ZERO_METRICS = ('{"ast_node_count":0,"collection_count":0,"collection_instance_c
 
 ```
 byte_mem（异步读已提交数组 + 同步写）：
-  %rd = pyc.byte_mem %clk, %rst, %raddr, %wvalid, %waddr, %wdata, %wstrb
+  %rd = pyc.byte_mem %clk, %raddr, %wvalid, %waddr, %wdata, %wstrb
         {depth = <字节数> : i64, name = "m1"} : iAddrBits, iData, iStrbBits
 sync_mem（1R1W，读数据打一拍寄存）：
   %rd = pyc.sync_mem %clk, %rst, %ren, %raddr, %wvalid, %waddr, %wdata, %wstrb
