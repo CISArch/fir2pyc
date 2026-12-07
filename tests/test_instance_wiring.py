@@ -460,6 +460,8 @@ def test_bare_wire_absorbs_driver_width(tmp_path):
     ret = re.search(r"return (.*?) :", body)
     assert ret and wire in ret.group(1), body
     assert "trunc" not in body, body
+
+
 PROBE_FIR = """
 circuit T :
   module T :
@@ -475,16 +477,35 @@ circuit T :
     q <= r
 """
 
+# Nested bundles and vectors: probe names must keep the flattened leaf path
+# ('w.x', 'v[0]', 'r.p') attached to the module name with a single dot.
+NESTED_PROBE_FIR = """
+FIRRTL version 1.1.0
+circuit N :
+  module N :
+    input clock : Clock
+    input reset : UInt<1>
+    input io : { a : UInt<8>, b : { c : UInt<4> } }
+    output q : UInt<8>
+    wire w : { x : UInt<8>, y : UInt<4> }
+    wire v : UInt<8>[2]
+    reg r : { p : UInt<8> }, clock with :
+      reset => (reset, UInt<8>("h0"))
+    w.x <= io.a
+    w.y <= io.b.c
+    v[0] <= io.a
+    v[1] <= io.a
+    r.p <= w.x
+    q <= w.x
+"""
+
+
+def probe_names(mlir: str) -> list:
+    return re.findall(r'pyc\.name = "([^"]*)"', mlir)
+
 
 def test_probe_names_selects_matching_leaves(tmp_path):
-    """--probe-names attaches pyc.name only to regex-selected wires/regs.
-
-    pycc's CppEmitter turns pyc.name-carrying values into ProbeRegistry
-    fields (eager under --observe-named=all), which is the only way to
-    observe module-internal FIRRTL signals without a Verilog/waveform
-    backend.  Names are "<Module>.<leaf-path>" so they stay unique after
-    pycc flattens the hierarchy.
-    """
+    """--probe-names attaches pyc.name only to regex-selected wires/regs."""
     mlir = emit(tmp_path, PROBE_FIR,
                 extra=("--probe-names", r"T\.(r|mid)$"))
     body = func_body(mlir, "T")
@@ -494,6 +515,96 @@ def test_probe_names_selects_matching_leaves(tmp_path):
     assert body.count("pyc.name") == 2, body
 
 
+def test_probe_names_nested_bundle_and_vector(tmp_path):
+    mlir = emit(tmp_path, NESTED_PROBE_FIR,
+                extra=("--probe-names", r"^N\.(w\.(x|y)|v\[\d\])$"))
+    names = probe_names(mlir)
+    assert sorted(set(names)) == ["N.v[0]", "N.v[1]", "N.w.x", "N.w.y"], names
+    # '<Module>.<leaf-path>' has exactly one separator dot
+    assert all(n.startswith("N.") and ".." not in n for n in names), names
+
+
+def test_probe_names_multiple_matches_and_nonmatches(tmp_path):
+    one = emit(tmp_path, NESTED_PROBE_FIR, extra=("--probe-names", r"r\.p$"))
+    assert probe_names(one) == ["N.r.p"]
+    none = emit(tmp_path, NESTED_PROBE_FIR, extra=("--probe-names", r"^Q\."))
+    assert probe_names(none) == []
+
+
+def test_probe_names_search_is_unanchored(tmp_path):
+    # re.search semantics: a pattern need not match the whole field name.
+    assert probe_names(emit(tmp_path, NESTED_PROBE_FIR,
+                            extra=("--probe-names", "w\\.x"))) == ["N.w.x"]
+    # '^' anchors to the module-qualified name, not to the leaf path.
+    assert probe_names(emit(tmp_path, NESTED_PROBE_FIR,
+                            extra=("--probe-names", "^x$"))) == []
+
+
+def test_probe_names_only_on_wires_and_regs(tmp_path):
+    # '.*' matches every field name; only emittable wire/reg leaves may get
+    # an attribute (never clock/reset ports or pyc_clk/pyc_rst tie-offs).
+    mlir = emit(tmp_path, PROBE_FIR, extra=("--probe-names", ".*"))
+    assert sorted(probe_names(mlir)) == ["T.mid", "T.r"], mlir
+    for line in mlir.splitlines():
+        if "pyc.name" in line:
+            assert "= pyc.wire" in line or "= pyc.reg" in line, line
+
+
 def test_probe_names_default_off(tmp_path):
-    mlir = emit(tmp_path, PROBE_FIR)
-    assert "pyc.name" not in mlir
+    default = emit(tmp_path, PROBE_FIR)
+    explicit = emit(tmp_path, PROBE_FIR, extra=("--probe-names", ""))
+    assert "pyc.name" not in default
+    assert default == explicit
+
+
+def test_probe_names_invalid_regex_is_cli_error(tmp_path):
+    fir = tmp_path / "dut.fir"
+    fir.write_text(PROBE_FIR)
+    out = tmp_path / "dut.mlir"
+    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
+         "--probe-names", "["],
+        capture_output=True, text=True, env=env,
+    )
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "invalid regex" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not out.exists()
+
+
+FLUSH_PROBE_FIR = """
+FIRRTL version 1.1.0
+circuit Top :
+  module Q :
+    input clock : Clock
+    input reset : Reset
+    input d : UInt<8>
+    output q : UInt<8>
+    reg r : UInt<8>, clock with :
+      reset => (reset, UInt<8>("h0"))
+    r <= d
+    q <= r
+
+  module Top :
+    input clock : Clock
+    input reset : Reset
+    input flush : UInt<1>
+    input d : UInt<8>
+    output q : UInt<8>
+    inst u of Q
+    u.clock <= clock
+    u.reset <= or(asUInt(reset), flush)
+    u.d <= d
+    q <= u.q
+"""
+
+
+def test_probe_names_cover_i1_reset_variant(tmp_path):
+    # A child reset driven by data emits an i1-reset variant function; probe
+    # naming must reach that function too, not only the base module.
+    mlir = emit(tmp_path, FLUSH_PROBE_FIR,
+                extra=("--probe-names", r"^Q\.r$"))
+    assert "pyc.name" in func_body(mlir, "Q")
+    variant = func_body(mlir, "Q_rst_i1")
+    assert '{pyc.name = "Q.r"}' in variant, variant

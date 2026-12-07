@@ -114,10 +114,22 @@ pyc-opt out.mlir -o /dev/null
 python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> [--stub-oversized-mems] -o top.mlir
 # 批量叶子模块 emit+pyc-opt
 python3 tools/masstest.py <file.fir>
+# 命名探针（wire/reg 叶子 -> pyc.name -> pycc ProbeRegistry）
+python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> \
+    --probe-names '^Frontend\.(s2_valid|s2_replay)$' -o top.mlir
 ```
 
 pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-opt}`。
 发射契约：`docs/pyc_emit_contract.md`（631 行，全部实测）。
+
+### 命名探针（--probe-names）
+
+对每个 wire/reg 叶子按 `<Module>.<leaf-path>`（模块名 + 单点 + 拍平后的叶子路径，
+如 `Frontend.s2_valid`、`T.r.p`、`T.v[0]`）做**未锚定** `re.search`，匹配者追加
+`{pyc.name = "..."}`；默认空正则不产生属性，输出与未加该选项逐字节一致。pycc
+`--emit=cpp --observe-named=all` 把命名值注册为 `ProbeRegistry` 字段，driver 用
+`findByPath("<instance>:<pyc.name>")` 读取；默认 `--observe-named=demand` 下仅被
+探针引用的 reg 可能被状态优化删除，完整探针须用 `all`。
 
 ## 架构
 
