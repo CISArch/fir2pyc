@@ -586,8 +586,9 @@ class ModuleLower:
                 (ins if lf.is_input else outs).append(lf)
         self.inst_info[s.name] = {
             "inst": s, "module": sub, "in": ins, "out": outs,
-            "symbol": self.child_symbols.get(sub.name,
-                                             self.child_symbol(sub))}
+            "symbol": (_ext_symbol(sub) if sub.ext else
+                       self.child_symbols.get(sub.name,
+                                              self.child_symbol(sub)))}
 
     def sync_leaf_widths_from_types(self) -> None:
         """Final pass: re-read each leaf's width from its nav'd type, so
@@ -1919,14 +1920,34 @@ class ModuleLower:
             ins, outs = info["in"], info["out"]
             if info["module"].ext:
                 self.stats["extmod_inst"] += 1
-                for lf in outs:
-                    dflt = info["module"].params.get("DEFAULT", "0")
-                    try:
-                        v = int(dflt)
-                    except ValueError:
-                        v = 0
-                    v &= (1 << max(lf.width, 1)) - 1
-                    self.stub_ssa[lf.key()] = self._const(v, max(lf.width, 1))
+                argvals = []
+                for lf in ins:
+                    if lf.is_clockish:
+                        argvals.append(self._clockish_value(lf))
+                    else:
+                        ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
+                        ssa, _w2, _sg2 = self._extend(ssa, w, sg, lf.width,
+                                                      lf.signed())
+                        argvals.append(ssa)
+                args = ", ".join(argvals)
+                tys_in = ", ".join(lf.pyctype() for lf in ins)
+                iname_u = self._unique(self._inst_name(iname),
+                                       self.inst_names_used)
+                sym = info["symbol"]
+                callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
+                if outs:
+                    reslist = [self.tmp() for _ in outs]
+                    res_tys = ", ".join(lf.pyctype() for lf in outs)
+                    ty = (f" : ({tys_in}) -> {res_tys}" if len(outs) == 1
+                          else f" : ({tys_in}) -> ({res_tys})")
+                    self.lines.append(
+                        f"  {', '.join(reslist)} = pyc.instance {args} "
+                        f"{callee}{ty}")
+                    for lf, ssa_val in zip(outs, reslist):
+                        self.inst_out_ssa[(lf.root, lf.path)] = ssa_val
+                else:
+                    self.lines.append(
+                        f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
                 continue
             argvals = []
             for lf in ins:
@@ -2464,6 +2485,19 @@ class ModuleLower:
         if k in seen:
             raise LowerError(f"clockish cycle at {lf.full()}")
         seen.add(k)
+        # A clock/reset produced by an instance (e.g. an ext clock gate) is a
+        # real net, not a reference to the primary clock.
+        for cond, val, _rel in lf.drivers:
+            if cond is not None or val is None:
+                continue
+            peeled = self._peel_ref(val)
+            if peeled is None:
+                continue
+            root, path = peeled
+            if root in self.inst_info:
+                ssa = self.inst_out_ssa.get((root, path))
+                if ssa is not None:
+                    return ssa
         # single unconditional passthrough driver?
         passthrough = None
         ok = True
@@ -3666,6 +3700,21 @@ def _plan_reset_variants(base_lowers, make_variant):
     return variants
 
 
+def _ext_symbol(mod) -> str:
+    name = mod.name
+    if name.startswith("plusarg_reader"):
+        fmt = mod.params.get("FORMAT", "")
+        if "tilelink_timeout" in fmt:
+            return "plusarg_tilelink_timeout"
+        if "max_core_cycles" in fmt:
+            return "plusarg_max_core_cycles"
+        name = "plusarg_" + fmt
+    s = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not re.match(r"^[A-Za-z_]", s):
+        s = "ext_" + s
+    return s
+
+
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback = None,
                   stub_oversized_mems: bool = False,
@@ -3779,7 +3828,38 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                     ml.inst_i1_reset.add(lf.key())
     stats_total = {}
     emit_errors = []
+    ext_emitted = set()
     for ml in lowers:
+        if not ml.mod.ext:
+            continue
+        sym = _ext_symbol(ml.mod)
+        if sym in ext_emitted:
+            continue
+        ext_emitted.add(sym)
+        in_lf = []
+        out_lf = []
+        for pml in lowers:
+            for info in pml.inst_info.values():
+                if info["module"] is ml.mod:
+                    in_lf, out_lf = info["in"], info["out"]
+                    break
+            if in_lf or out_lf:
+                break
+        if not in_lf and not out_lf:
+            continue
+        def _pn(path):
+            return path.lstrip(".").replace(".", "_") if path else "port"
+        arg_names = ", ".join(f'"{_pn(lf.path)}"' for lf in in_lf)
+        res_names = ", ".join(f'"{_pn(lf.path)}"' for lf in out_lf)
+        in_tys = ", ".join(lf.pyctype() for lf in in_lf)
+        out_tys = ", ".join(lf.pyctype() for lf in out_lf)
+        out_sig = out_tys if len(out_lf) == 1 else f"({out_tys})"
+        lines.append(
+            f"  pyc.ext_module @{sym} {{arg_names = [{arg_names}], "
+            f"result_names = [{res_names}]}} : ({in_tys}) -> {out_sig}")
+    for ml in lowers:
+        if ml.mod.ext:
+            continue
         try:
             lines.append(ml.emit().rstrip("\n"))
         except LowerError as exc:
