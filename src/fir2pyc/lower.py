@@ -381,11 +381,29 @@ class Env:
 # Module lowering
 # ---------------------------------------------------------------------------
 
+def compile_probe_names(pattern: str):
+    """Compile the --probe-names regex; an empty pattern disables naming."""
+    return re.compile(pattern) if pattern else None
+
+
+def probe_field_name(module: str, leaf_path: str) -> str:
+    """Probe field name '<Module>.<leaf-path>' with exactly one separator dot."""
+    path = leaf_path.lstrip(".")
+    return f"{module}.{path}" if path else module
+
+
+def _mlir_string(text: str) -> str:
+    """Quote text as an MLIR string literal."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 class ModuleLower:
     def __init__(self, circuit: Circuit, mod: Module, symbol: str,
                  note=lambda kind, detail: None,
                  stub_oversized_mems: bool = False,
-                 mem_reg_bank_cap: int = MAX_BANK_DEPTH):
+                 mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                 probe_names: str = ""):
+        self.probe_re = compile_probe_names(probe_names)
         self.stub_oversized_mems = stub_oversized_mems
         self.mem_reg_bank_cap = mem_reg_bank_cap
         self._mem_op_seq = 0
@@ -443,6 +461,17 @@ class ModuleLower:
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
                       "stubbed_mem": 0}
+
+    # ---------------- named debug probes ----------------
+    def _probe_attr(self, lf: Leaf) -> str:
+        """`{pyc.name = ...}` attr-dict for a regex-selected wire/reg leaf."""
+        if self.probe_re is None or lf.kind not in ("uint", "sint"):
+            return ""
+        name = probe_field_name(self.mod.name, lf.full())
+        if not self.probe_re.search(name):
+            return ""
+        self.stats["probe_named"] = self.stats.get("probe_named", 0) + 1
+        return f" {{pyc.name = {_mlir_string(name)}}}"
 
     # ---------------- leaf registry ----------------
     def leaf(self, root: str, path: str, ftype: FirType, is_input: bool = False) -> Leaf:
@@ -1455,7 +1484,8 @@ class ModuleLower:
             decl = self.env.decls.get(lf.root)
             if isinstance(decl, Wire) and not lf.is_clockish:
                 ssa = self.tmp()
-                self.lines.append(f"  {ssa} = pyc.wire : {lf.pyctype()}")
+                self.lines.append(
+                    f"  {ssa} = pyc.wire{self._probe_attr(lf)} : {lf.pyctype()}")
                 self.wire_ssa[key] = ssa
 
     # ---- memories ----------------
@@ -1536,7 +1566,8 @@ class ModuleLower:
                     self.flush_en_extra[key] = enw
                     en = enw
                 self.lines.append(
-                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, {init} : {lf.pyctype()}")
+                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, "
+                    f"{init}{self._probe_attr(lf)} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
 
@@ -3529,7 +3560,8 @@ def _plan_reset_variants(base_lowers, make_variant):
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback = None,
                   stub_oversized_mems: bool = False,
-                  mem_reg_bank_cap: int = MAX_BANK_DEPTH) -> str:
+                  mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                  probe_names: str = "") -> str:
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
@@ -3553,7 +3585,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     for name in order:
         ml = ModuleLower(circuit, circuit.modules[name], symbols[name],
                          note=note, stub_oversized_mems=stub_oversized_mems,
-                         mem_reg_bank_cap=mem_reg_bank_cap)
+                         mem_reg_bank_cap=mem_reg_bank_cap,
+                         probe_names=probe_names)
         ml.child_symbols = symbols
         base_lowers.append(ml)
     # bottom-up: infer children first so their bare-port widths are known
@@ -3577,7 +3610,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
         variant_symbols[(name, keys)] = sym
         v = ModuleLower(circuit, mod, sym,
                         note=note, stub_oversized_mems=stub_oversized_mems,
-                        mem_reg_bank_cap=mem_reg_bank_cap)
+                        mem_reg_bank_cap=mem_reg_bank_cap,
+                        probe_names=probe_names)
         v.flush_rst = True
         v.flush_rst_keys = keys
         v.child_symbols = symbols

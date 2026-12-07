@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import threading
 
@@ -40,6 +41,16 @@ def run_with_big_stack(fn, stack_bytes=512 * 1024 * 1024):
     if "exc" in box:
         raise box["exc"]
     return box.get("ret")
+
+
+def _probe_names(text: str) -> str:
+    """Validate --probe-names at argparse time so a bad regex is a CLI error."""
+    try:
+        re.compile(text)
+    except re.error as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid regex {text!r}: {exc}") from None
+    return text
 
 
 def cmd_parse(args: argparse.Namespace) -> int:
@@ -91,14 +102,16 @@ def cmd_emit(args: argparse.Namespace) -> int:
             return lower_circuit(circuit, args.module, note=_note,
                                  orphan_width_fallback=(False if args.strict_widths else None),
                                  stub_oversized_mems=args.stub_oversized_mems,
-                                 mem_reg_bank_cap=args.mem_reg_bank_cap)
+                                 mem_reg_bank_cap=args.mem_reg_bank_cap,
+                                 probe_names=args.probe_names)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
         return lower_circuit(circuit, top, note=_note,
                              orphan_width_fallback=(False if args.strict_widths else None),
                              stub_oversized_mems=args.stub_oversized_mems,
-                             mem_reg_bank_cap=args.mem_reg_bank_cap)
+                             mem_reg_bank_cap=args.mem_reg_bank_cap,
+                             probe_names=args.probe_names)
 
     try:
         text = run_with_big_stack(_work)
@@ -147,6 +160,13 @@ def main(argv=None) -> int:
                         "as h10040, 0h1f, 42 or 0b101, and NEW may be a typed "
                         "literal to widen the result, e.g. "
                         'h10040=UInt<32>("h80000000")')
+    p.add_argument("--probe-names", type=_probe_names, default="",
+                   metavar="REGEX",
+                   help="attach pyc.name to wires/regs whose "
+                        "'<Module>.<leaf-path>' matches REGEX (unanchored "
+                        "re.search; use ^...$ to anchor). pycc exposes named "
+                        "values as ProbeRegistry fields (eager with pycc "
+                        "--observe-named=all); empty (default) names nothing")
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "
