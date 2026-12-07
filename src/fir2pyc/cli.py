@@ -154,7 +154,7 @@ def main(argv=None) -> int:
                    help="emit constant stubs for FIRRTL extmodules (bypass black boxes)")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
-    p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
+    p.add_argument("--mem-reg-bank-cap", type=int, default=64,
                    help="depth (entries) below which memories become "
                         "register banks; deeper ones become pyc.byte_mem")
     p.add_argument("--rewrite-literal", action="append", default=[],
