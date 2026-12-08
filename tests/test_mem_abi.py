@@ -54,7 +54,7 @@ def test_stats_are_counted_once(tmp_path):
 
 @pytest.mark.skipif(not ROCKET_FIR.exists(),
                     reason=f"Rocket FIRRTL fixture not present ({ROCKET_FIR})")
-def test_byte_mem_has_six_operands(tmp_path):
+def test_async_mem_nm_ports(tmp_path):
     fir = tmp_path / "rocket.fir"
     fir.write_text(ROCKET_FIR.read_text())
     out = tmp_path / "axi4ram.mlir"
@@ -65,8 +65,7 @@ def test_byte_mem_has_six_operands(tmp_path):
         env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     text = out.read_text()
-    lines = [ln for ln in text.splitlines() if "pyc.byte_mem" in ln]
-    assert lines, "no pyc.byte_mem emitted"
+    lines = [ln for ln in text.splitlines() if "pyc.async_mem_nm" in ln]
+    assert lines, "no pyc.async_mem_nm emitted"
     for ln in lines:
-        ops = ln.split("pyc.byte_mem ", 1)[1].split(" {", 1)[0]
-        assert len([o for o in ops.split(",") if o.strip()]) == 6, ln
+        assert "rd_ports = 1" in ln and "wr_ports = 1" in ln, ln
