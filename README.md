@@ -62,6 +62,23 @@ RocketChip DefaultConfig（freechips.rocketchip.system，FIRRTL 1.1.0，
 - BOOM 全量回归零影响（281/285 + LFSR_2/BoomRAS/CSRFile/DecodeUnit
   check 全 PASS）。
 
+### 2026-12-08 复测：TestHarness.stripped.fir（FIRRTL 3.3.0，565 模块）
+
+输入 `/home/zhangzijie/rocket-chip/generated-fir/TestHarness.stripped.fir`，
+产物在 `rocket/`。上面 11-12 的数字来自旧输入（FIRRTL 1.1.0、静默降级
+时期，含 3 个 stub），不能作为当前依据。
+
+- **整核 emit 干净通过**（默认拒绝降级，未加 `--allow-stubbed-mems`）：
+  `rocket/TestHarness.mlir` 362,494 行 / 565 `func.func`，**0 个桩**。
+  note：`approx_clock=450`、`approx_reset=48`、`real_mem=1`，与 BOOM 整核
+  同类（单时钟聚合器的 `clockish drivers -> pyc_rst` 近似），无新增类别。
+- **181/181 叶模块等价对拍 MATCH**（`tools/eqsweep.py`，cycles=20，seed=1；
+  `rocket/eqsweep/results.tsv`），0 pycc-error、0 timeout。
+- 过程中暴露并修复 1 个 lowerer 缺陷（`docs/fix_20261207.md` §10）：顶层
+  `connect` 带动态 LHS 下标时守卫与 `None` 的 when 条件做 `and`，整个模块
+  emit 失败（`TLDebugModuleInner`）。11 月该模块是被**静默**替换成常量 0
+  桩的 3 个之一。回归测试 `tests/test_top_level_dyn_lhs.py`。
+
 ## 性能对比：fir2pyc vs Chisel 直出（-O3，Rocket DefaultConfig，2026-11-13）
 
 | 路径 | cycles/s (-O3) | 口径 |

@@ -1096,8 +1096,19 @@ class ModuleLower:
 
     def _collect_connect(self, s: Connect, cond) -> None:
         for kind, lf, extra, suffix in self._lhs_leaf_list(s.lhs):
-            c = cond if extra is None else Expr(
-                kind="prim", op="and", args=[cond, extra])
+            # Same three-way combine as the Invalidate path in `_collect`: a
+            # dynamic LHS (subaccess) carries a per-element hit term in
+            # `extra`; a connect at the top level has no enclosing when, so
+            # `cond` is None and must not be ANDed in.  Building
+            # `and(None, eq(idx, i))` failed the prim-op None check and took
+            # the whole module down with it (Rocket TLDebugModuleInner:
+            # `connect flags[_T_364].resume, ...`).
+            if extra is None:
+                c = cond
+            elif cond is None:
+                c = extra
+            else:
+                c = Expr(kind="prim", op="and", args=[cond, extra])
             if kind == "rev":
                 # FIRRTL aggregate connect: flipped members transfer in the
                 # opposite direction, i.e. the RHS leaf is driven from here.

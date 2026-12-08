@@ -32,10 +32,18 @@ def _has_inst_or_mem(stmts) -> bool:
 from fir2pyc.lower import ModuleLower  # noqa: E402
 from fir2pyc.cli import run_with_big_stack  # noqa: E402
 
-PYC = os.environ.get(
-    "PYC",
-    "/home/lidongzhe/pycircuit-workspace/pyCircuit-dev"
-    "/.pycircuit_out/toolchain/install/bin")
+def _default_pyc() -> str:
+    """Toolchain bin dir, resolved the same way eqcheck resolves pycc
+    ($PYCIRCUIT_ROOT/.pycircuit_out/toolchain/install/bin, else $PATH) instead
+    of one user's hard-coded home directory."""
+    pyc = os.environ.get("PYC")
+    if pyc:
+        return pyc
+    from fir2pyc.eqcheck import DEFAULT_PYCC
+    return os.path.dirname(DEFAULT_PYCC) if os.path.sep in DEFAULT_PYCC else "."
+
+
+PYC = _default_pyc()
 
 
 def main() -> int:
