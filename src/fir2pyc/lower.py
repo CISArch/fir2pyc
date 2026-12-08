@@ -1781,6 +1781,11 @@ class ModuleLower:
             if info["module"].ext:
                 self.stats["extmod_inst"] += 1
                 for lf in outs:
+                    if lf.is_clockish:
+                        src = next((x for x in ins if x.is_clockish), None)
+                        if src is not None:
+                            self.stub_ssa[lf.key()] = self._clockish_value(src)
+                            continue
                     dflt = info["module"].params.get("DEFAULT", "0")
                     try:
                         v = int(dflt)
@@ -1923,6 +1928,11 @@ class ModuleLower:
             if info["module"].ext and self.stub_extmodules:
                 self.stats["extmod_inst"] += 1
                 for lf in outs:
+                    if lf.is_clockish:
+                        src = next((x for x in ins if x.is_clockish), None)
+                        if src is not None:
+                            self.stub_ssa[lf.key()] = self._clockish_value(src)
+                            continue
                     dflt = info["module"].params.get("DEFAULT", "0")
                     try:
                         v = int(dflt)
@@ -2374,13 +2384,20 @@ class ModuleLower:
         finally:
             st["resolving"] = False
         wv, wa, wd, ws = wops
+        ren = self._const(1, 1)
+        attrs = (f'depth = {info["depth"] * st["nb2"]}, '
+                 f'name = "{self._mem_op_name()}", rd_ports = 1, '
+                 'wr_ports = 1, '
+                 'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
+        init = st.get("init")
+        if init:
+            attrs += f', init = "{init}"'
         bm = self.tmp()
         self.lines.append(
-            f"  {bm} = pyc.byte_mem {self._clock_arg()}, "
-            f"{raddr_b}, {wv}, {wa}, {wd}, {ws} "
-            f"{{depth = {info['depth'] * st['nb2']}, "
-            f"name = \"{self._mem_op_name()}\"}} : "
-            f"i{st['abw']}, i{st['pad']}, i{st['nb2']}")
+            f'  {bm} = "pyc.async_mem_nm"({ren}, {raddr_b}, {wv}, {wa}, '
+            f'{wd}, {ws}, {self._clock_arg()}) {{{attrs}}} : '
+            f'(i1, i{st["abw"]}, i1, i{st["abw"]}, i{st["pad"]}, '
+            f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
         return bm
 
     def _real_mem_raddr(self, info: dict, decl, st: dict) -> str:
@@ -2961,20 +2978,30 @@ class ModuleLower:
             raise LowerError(f"subaccess on non-vector {root}{path}")
         t_at = self._nav(pre_t.elem, suffix, f"{root}{path}[i]") if suffix \
             else pre_t.elem
-        acc = None
-        ib = idx_width(pre_t.size)
+        vals = []
         lw = ls = None
+        ib = idx_width(pre_t.size)
         for ei in range(pre_t.size):
             ssa, lw, ls = self._resolve_ref(
                 root, f"{path}[{ei}]" + suffix)
-            cond = self._resolve_cond(Expr(kind="prim", op="eq", args=[
-                idx, Expr(kind="lit", value=ei, width=ib)]))
-            if acc is None:
-                # out-of-range index -> 0 (x-0 convention, matches evalfir's
-                # no-driver default); element 0 must be muxed like the rest
-                acc = self._const(0, lw)
-            acc = self._emit_mux(cond, ssa, acc, lw)
-        return acc, lw, ls
+            vals.append(ssa)
+        if lw is None:
+            lw, ls = w, signed
+        n = 1
+        while n < len(vals):
+            n <<= 1
+        zero = self._const(0, lw)
+        vals.extend([zero] * (n - len(vals)))
+
+        def build(lo: int, hi: int) -> str:
+            if hi - lo == 1:
+                return vals[lo]
+            mid = (lo + hi) // 2
+            cond = self._resolve_cond(Expr(kind="prim", op="lt", args=[
+                idx, Expr(kind="lit", value=mid, width=ib)]))
+            return self._emit_mux(cond, build(lo, mid), build(mid, hi), lw)
+
+        return build(0, n), lw, ls
 
     def _resolve_ref(self, root: str, path: str) -> tuple:
         decl = self.env.decls.get(root)
