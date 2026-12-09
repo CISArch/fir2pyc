@@ -2334,6 +2334,18 @@ class ModuleLower:
                 st["abw"] = idx_width(info["depth"])
         return st
 
+    def _real_mem_baddr(self, eaddr: str, abits: int, st: dict) -> str:
+        """Memory address of an entry: the index shifted up to the address width."""
+        sh = st["abw"] - abits
+        if sh:
+            wide, _w, _s = self._extend(eaddr, abits, False, abits + sh, False)
+            t = self.tmp()
+            self.lines.append(
+                f"  {t} = pyc.shli {wide} {{amount = {sh}}} : i{abits + sh}")
+            eaddr, abits = t, abits + sh
+        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
+        return raddr
+
     def _real_mem_write_ops(self, info: dict, field: str) -> tuple:
         """(wvalid, waddr, wdata, wstrb) for one field's single write port."""
         s = info["decl"].name
@@ -2359,7 +2371,7 @@ class ModuleLower:
             wv = self._const(0, 1)
         wd = self._memport_data(pi, field, pad)
         addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
-        wa, _w2, _s2 = self._extend(addr, abits, False, abw, False)
+        wa = self._real_mem_baddr(addr, abits, st)
         if nb2 == 1:
             ws = wv
         else:
@@ -2450,8 +2462,7 @@ class ModuleLower:
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
-        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
-        return raddr
+        return self._real_mem_baddr(eaddr, abits, st)
 
     def _real_mem_read(self, info: dict, field: str, lw: int, ls: bool,
                        decl) -> tuple:
