@@ -11,7 +11,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 FIR = """\
-FIRRTL version 1.1.0
+FIRRTL version 3.3.0
 circuit E :
   extmodule plusarg_reader :
     output out : UInt<32>
@@ -38,16 +38,16 @@ circuit E :
     output o2 : UInt<32>
     inst gg of EICG_wrapper
     gg.in <= clock
-    gg.test_en <= UInt<1>(0h0)
-    gg.en <= UInt<1>(0h1)
+    gg.test_en <= UInt<1>(0)
+    gg.en <= UInt<1>(1)
     inst pr of plusarg_reader
     inst dd of SimDTM
     dd.clk <= gg.out
     dd.reset <= reset
-    dd.debug.req.ready <= UInt<1>(0h0)
-    dd.debug.resp.valid <= UInt<1>(0h0)
-    dd.debug.resp.bits.data <= UInt<32>(0h0)
-    dd.debug.resp.bits.resp <= UInt<2>(0h0)
+    dd.debug.req.ready <= UInt<1>(0)
+    dd.debug.resp.valid <= UInt<1>(0)
+    dd.debug.resp.bits.data <= UInt<32>(0)
+    dd.debug.resp.bits.resp <= UInt<2>(0)
     o1 <= pr.out
     o2 <= dd.exit
 """
