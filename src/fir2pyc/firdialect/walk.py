@@ -161,12 +161,30 @@ def _string(attr) -> str:
     return str(value) if value is not None else str(attr).strip('"')
 
 
+_ATTR_INT_RE = re.compile(r"^(?:(\d+)')?(?:([hbod])([0-9a-fA-F]+)|(\d+))$")
+
+
+def _int_attr(attr) -> int:
+    """Exact integer of an attribute; IntegerAttr.value wraps past 64 bits."""
+    text = str(attr).split(" : ", 1)[0].strip()
+    sign = -1 if text.startswith("-") else 1
+    match = _ATTR_INT_RE.match(text.lstrip("-"))
+    if not match:
+        raise WalkError("<attribute>", f"unparsable integer attribute {text!r}")
+    radix, digits, decimal = match.groups()[1:]
+    if decimal is not None:
+        return sign * int(decimal)
+    return sign * int(digits, {"h": 16, "b": 2, "o": 8, "d": 10}[radix])
+
+
 def _attrs(operation) -> dict:
     out = {}
     for named in operation.attributes:
         attr = named.attr
         value = getattr(attr, "value", None)
-        if value is None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = _int_attr(attr)
+        elif value is None:
             if hasattr(attr, "__iter__"):
                 value = [str(getattr(e, "value", e)) for e in attr]
             else:
