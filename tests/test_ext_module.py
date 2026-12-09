@@ -315,3 +315,21 @@ def test_regular_instance_cycle_stays_prewired_under_extmodule_flags(tmp_path):
         wire = lines[i_a].split("pyc.instance ", 1)[1].split(" {callee")[0].split(", ")[2]
         assert re.search(rf"^\s*{re.escape(wire)} = pyc\.wire : i1$", "\n".join(lines[:i_a]), re.M), flags
         assert any(l.strip() == f"pyc.assign {wire}, %{b_y} : i1" for l in lines[i_b:]), flags
+
+
+def test_ext_registered_emits_comb_cut(tmp_path):
+    fir = tmp_path / "dut.fir"
+    fir.write_text(FIR)
+    out = tmp_path / "dut.mlir"
+    proc = subprocess.run(
+        [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
+         "--ext-registered", "SimDTM", "-o", str(out)],
+        capture_output=True, text=True,
+        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = out.read_text().splitlines()
+    decl = next(l for l in lines if l.startswith("  pyc.ext_module @SimDTM"))
+    assert 'comb_cut = {"clk" = [' in decl and '"debug_req_ready" = [' in decl, decl
+    assert '"exit"' in decl.split('" = [', 1)[1].split(']')[0], decl
+    assert "comb_cut" not in next(l for l in lines if l.startswith("  pyc.ext_module @EICG_wrapper"))

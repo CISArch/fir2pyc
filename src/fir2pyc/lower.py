@@ -3875,7 +3875,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   mem_reg_bank_cap: int = MAX_BANK_DEPTH,
                   probe_names: str = "",
                   stub_extmodules: bool = False,
-                  keep_extmodules: tuple = ()) -> str:
+                  keep_extmodules: tuple = (),
+                  ext_registered: tuple = ()) -> str:
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
@@ -4013,9 +4014,15 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
         in_tys = ", ".join(lf.pyctype() for lf in in_lf)
         out_tys = ", ".join(lf.pyctype() for lf in out_lf)
         out_sig = out_tys if len(out_lf) == 1 else f"({out_tys})"
+        cut = ""
+        if ml.mod.name in ext_registered or sym in ext_registered:
+            all_out = ", ".join(f'"{_pn(lf.path)}"' for lf in out_lf)
+            cut = (", comb_cut = {"
+                   + ", ".join(f'"{_pn(lf.path)}" = [{all_out}]' for lf in in_lf)
+                   + "}")
         lines.append(
             f"  pyc.ext_module @{sym} {{arg_names = [{arg_names}], "
-            f"result_names = [{res_names}]}} : ({in_tys}) -> {out_sig}")
+            f"result_names = [{res_names}]{cut}}} : ({in_tys}) -> {out_sig}")
     for ml in lowers:
         if ml.mod.ext:
             continue
