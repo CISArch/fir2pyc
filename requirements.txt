@@ -1,0 +1,3 @@
+# Python bindings for MLIR/CIRCT; the version must match the firtool that
+# produces the generic FIRRTL dialect input.
+circt==1.62.0
