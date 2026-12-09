@@ -262,12 +262,16 @@ def _prim_type(e: Expr, env) -> FirType:
         return FirType(kind=expr_type(e.args[0], env).kind, width=e.consts[0])
     if op == "tail":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "shl":
         t = expr_type(e.args[0], env)
         return FirType(kind=t.kind, width=t.width + e.consts[0])
     if op == "shr":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "dshl":
         ta, tb = expr_type(e.args[0], env), expr_type(e.args[1], env)
@@ -653,8 +657,19 @@ class ModuleLower:
                 return (root, path)
             return None
 
+        BARE0: set = set()  # leaves that were width-less in the source FIR
+        for _lf in self.leaves.values():
+            try:
+                _bt = self._nav(self.env.types[_lf.root], _lf.path, _lf.root)
+            except (LowerError, KeyError):
+                continue
+            if _bt is not None and _bt.kind in ("uint", "sint") and _bt.width < 0:
+                BARE0.add((_lf.root, _lf.path))
+
         def nom_width(key):
             root, path = key
+            if key in BARE0:
+                return -1  # inferred, not declared: never authoritative
             try:
                 t = self._nav(self.env.types[root], path, root)
                 return t.width if t.kind in ("uint", "sint") else None
@@ -801,7 +816,36 @@ class ModuleLower:
             if _it.kind in ("uint", "sint") and _it.width > 0:
                 _k = (_dn, "")
                 LB[_k] = max(LB.get(_k, -1), _it.width)
-        for _round in range(4):
+        def refresh_types():
+            """Apply current lower bounds to bare decl types and re-type Nodes
+            (definition order), so a node like shr(bare_wire, n) is re-derived
+            once the wire's width is known instead of keeping the clamped
+            width snapshotted while the operand was still bare."""
+            _chg = False
+            for (_r, _p), _w in LB.items():
+                try:
+                    _t = self._nav(self.env.types[_r], _p, _r)
+                except (LowerError, KeyError):
+                    continue
+                if _t.kind in ("uint", "sint") and _t.width < _w:
+                    _t.width = _w
+            for _nm, _dc in self.env.decls.items():
+                if not isinstance(_dc, Node):
+                    continue
+                try:
+                    _nt = expr_type(_dc.expr, self.env)
+                except LowerError:
+                    continue
+                if _nt is not None:
+                    _old = self.env.types.get(_nm)
+                    if _old is None or _old.kind != _nt.kind \
+                            or getattr(_old, "width", None) != _nt.width:
+                        _chg = True
+                    self.env.types[_nm] = _nt
+            return _chg
+
+        refresh_types()  # LB seeds (e.g. init widths) may already resolve nodes
+        for _round in range(16):
             changed = False
             for c in cons:
                 if c[0] == "bits":
@@ -835,7 +879,8 @@ class ModuleLower:
                         if m > LB.get(key, -1):
                             LB[key] = m
                             changed = True
-            if not changed:
+            _rchg = refresh_types()
+            if not changed and not _rchg:
                 break
         import os as _os2
         if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
@@ -2331,7 +2376,21 @@ class ModuleLower:
             st["pad"] = nb2 * 8
             st["nb2"] = nb2
             st["abw"] = idx_width(info["depth"]) + (nb2 - 1).bit_length()
+            if info["decl"].kind == "smem":
+                st["abw"] = idx_width(info["depth"])
         return st
+
+    def _real_mem_baddr(self, eaddr: str, abits: int, st: dict) -> str:
+        """Memory address of an entry: the index shifted up to the address width."""
+        sh = st["abw"] - abits
+        if sh:
+            wide, _w, _s = self._extend(eaddr, abits, False, abits + sh, False)
+            t = self.tmp()
+            self.lines.append(
+                f"  {t} = pyc.shli {wide} {{amount = {sh}}} : i{abits + sh}")
+            eaddr, abits = t, abits + sh
+        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
+        return raddr
 
     def _real_mem_write_ops(self, info: dict, field: str) -> tuple:
         """(wvalid, waddr, wdata, wstrb) for one field's single write port."""
@@ -2358,15 +2417,17 @@ class ModuleLower:
             wv = self._const(0, 1)
         wd = self._memport_data(pi, field, pad)
         addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
-        wa, _w2, _s2 = self._extend(addr, abits, False, abw, False)
+        wa = self._real_mem_baddr(addr, abits, st)
         if nb2 == 1:
             ws = wv
         else:
-            wvn, _xw, _xs = self._extend(wv, 1, False, nb2, False)
+            # Replicate the 1-bit write enable across all byte lanes.
             ones = self._const((1 << nb2) - 1, nb2)
+            zeros = self._const(0, nb2)
             ws = self.tmp()
             self.lines.append(
-                f"  {ws} = pyc.and {wvn}, {ones} : i{nb2}, i{nb2} -> i{nb2}")
+                f"  {ws} = pyc.mux {wv}, {ones}, {zeros} : "
+                f"i1, i{nb2}, i{nb2} -> i{nb2}")
         return (wv, wa, wd, ws)
 
     def _real_mem_op(self, info: dict, field: str, raddr_b: str) -> str:
@@ -2401,6 +2462,35 @@ class ModuleLower:
             f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
         return bm
 
+    def _real_mem_sync_op(self, info: dict, field: str, raddr_b: str,
+                          ren: str) -> str:
+        st = info["fields"][field]
+        if st.get("resolving"):
+            raise _RealMemCycle("sync read->write cycle")
+        st["resolving"] = True
+        try:
+            wops = st.get("wops")
+            if wops is None:
+                wops = self._real_mem_write_ops(info, field)
+                st["wops"] = wops
+        except _RealMemCycle:
+            st["failed"] = True
+            raise
+        finally:
+            st["resolving"] = False
+        wv, wa, wd, ws = wops
+        attrs = (f'depth = {info["depth"]}, '
+                 f'name = "{self._mem_op_name()}", read_mode = "old", '
+                 'rd_ports = 1, wr_ports = 1, '
+                 'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
+        bm = self.tmp()
+        self.lines.append(
+            f'  {bm} = "pyc.sync_mem_nm"({ren}, {raddr_b}, {wv}, {wa}, '
+            f'{wd}, {ws}, {self._clock_arg()}) {{{attrs}}} : '
+            f'(i1, i{st["abw"]}, i1, i{st["abw"]}, i{st["pad"]}, '
+            f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
+        return bm
+
     def _real_mem_raddr(self, info: dict, decl, st: dict) -> str:
         abits = idx_width(info["depth"])
         declinfo = self.memport_info[decl.name]
@@ -2418,8 +2508,7 @@ class ModuleLower:
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
-        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
-        return raddr
+        return self._real_mem_baddr(eaddr, abits, st)
 
     def _real_mem_read(self, info: dict, field: str, lw: int, ls: bool,
                        decl) -> tuple:
@@ -2434,8 +2523,16 @@ class ModuleLower:
         if st.get("resolving"):
             raise _RealMemCycle("comb read->write cycle")
         try:
-            raddr_b = self._real_mem_raddr(info, decl, st)
-            bm = self._real_mem_op(info, field, raddr_b)
+            if info["decl"].kind == "smem":
+                declinfo = self.memport_info[decl.name]
+                en, addr = self._memport_en_addr(decl.name, declinfo)
+                abits = idx_width(info["depth"])
+                raddr_b, _w2, _s2 = self._extend(addr, abits, False,
+                                                 st["abw"], False)
+                bm = self._real_mem_sync_op(info, field, raddr_b, en)
+            else:
+                raddr_b = self._real_mem_raddr(info, decl, st)
+                bm = self._real_mem_op(info, field, raddr_b)
         except _RealMemCycle as exc:
             # hard error: silently stubbing multi-write-port or cyclic
             # memories produces wrong simulation results; the module
