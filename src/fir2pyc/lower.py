@@ -2361,11 +2361,13 @@ class ModuleLower:
         if nb2 == 1:
             ws = wv
         else:
-            wvn, _xw, _xs = self._extend(wv, 1, False, nb2, False)
+            # Replicate the 1-bit write enable across all byte lanes.
             ones = self._const((1 << nb2) - 1, nb2)
+            zeros = self._const(0, nb2)
             ws = self.tmp()
             self.lines.append(
-                f"  {ws} = pyc.and {wvn}, {ones} : i{nb2}, i{nb2} -> i{nb2}")
+                f"  {ws} = pyc.mux {wv}, {ones}, {zeros} : "
+                f"i1, i{nb2}, i{nb2} -> i{nb2}")
         return (wv, wa, wd, ws)
 
     def _real_mem_op(self, info: dict, field: str, raddr_b: str) -> str:
