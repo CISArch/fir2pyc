@@ -75,15 +75,15 @@ int main(int argc, char** argv) {
     // lowers bare regs against -- see lower.py module docstring).  The
     // module's own reset port (a stimulus column) handles regreset regs.
     dut.pyc_rst = pyc::cpp::Bits<1>{ 0x0ull };
-    dut.comb();  // settle combinational outputs from current state + inputs
+    dut.eval();  // settle combinational outputs from current state + inputs
     std::cout << "ST " << c%%PRINTS%% << "\n";
     dut.%%CLK%% = pyc::cpp::Bits<1>{1};
-    dut.tick();
-    dut.commit();
+    dut.tick_sample();
+    dut.tick_commit();
+    dut.eval();
     dut.%%CLK%% = pyc::cpp::Bits<1>{0};
-    dut.tick();
-    dut.commit();
-    dut.comb();
+    dut.tick_sample();
+    dut.tick_commit();
   }
   return 0;
 }
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
   }
   Dut dut;
 %%DRIVES%%
-  dut.comb();  // settle combinational outputs from inputs (no state)
+  dut.eval();  // settle combinational outputs from inputs (no state)
   std::cout << "ST 0"%%PRINTS%% << "\n";
   return 0;
 }
