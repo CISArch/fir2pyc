@@ -1167,8 +1167,9 @@ class ModuleLower:
 
     def _collect_connect(self, s: Connect, cond) -> None:
         for kind, lf, extra, suffix in self._lhs_leaf_list(s.lhs):
-            c = cond if extra is None else Expr(
-                kind="prim", op="and", args=[cond, extra])
+            c = (cond if extra is None else
+                 extra if cond is None else Expr(
+                     kind="prim", op="and", args=[cond, extra]))
             if kind == "rev":
                 # FIRRTL aggregate connect: flipped members transfer in the
                 # opposite direction, i.e. the RHS leaf is driven from here.
