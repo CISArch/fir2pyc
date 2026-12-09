@@ -2330,6 +2330,8 @@ class ModuleLower:
             st["pad"] = nb2 * 8
             st["nb2"] = nb2
             st["abw"] = idx_width(info["depth"]) + (nb2 - 1).bit_length()
+            if info["decl"].kind == "smem":
+                st["abw"] = idx_width(info["depth"])
         return st
 
     def _real_mem_write_ops(self, info: dict, field: str) -> tuple:
@@ -2402,6 +2404,35 @@ class ModuleLower:
             f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
         return bm
 
+    def _real_mem_sync_op(self, info: dict, field: str, raddr_b: str,
+                          ren: str) -> str:
+        st = info["fields"][field]
+        if st.get("resolving"):
+            raise _RealMemCycle("sync read->write cycle")
+        st["resolving"] = True
+        try:
+            wops = st.get("wops")
+            if wops is None:
+                wops = self._real_mem_write_ops(info, field)
+                st["wops"] = wops
+        except _RealMemCycle:
+            st["failed"] = True
+            raise
+        finally:
+            st["resolving"] = False
+        wv, wa, wd, ws = wops
+        attrs = (f'depth = {info["depth"]}, '
+                 f'name = "{self._mem_op_name()}", read_mode = "old", '
+                 'rd_ports = 1, wr_ports = 1, '
+                 'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
+        bm = self.tmp()
+        self.lines.append(
+            f'  {bm} = "pyc.sync_mem_nm"({ren}, {raddr_b}, {wv}, {wa}, '
+            f'{wd}, {ws}, {self._clock_arg()}) {{{attrs}}} : '
+            f'(i1, i{st["abw"]}, i1, i{st["abw"]}, i{st["pad"]}, '
+            f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
+        return bm
+
     def _real_mem_raddr(self, info: dict, decl, st: dict) -> str:
         abits = idx_width(info["depth"])
         declinfo = self.memport_info[decl.name]
@@ -2435,8 +2466,16 @@ class ModuleLower:
         if st.get("resolving"):
             raise _RealMemCycle("comb read->write cycle")
         try:
-            raddr_b = self._real_mem_raddr(info, decl, st)
-            bm = self._real_mem_op(info, field, raddr_b)
+            if info["decl"].kind == "smem":
+                declinfo = self.memport_info[decl.name]
+                en, addr = self._memport_en_addr(decl.name, declinfo)
+                abits = idx_width(info["depth"])
+                raddr_b, _w2, _s2 = self._extend(addr, abits, False,
+                                                 st["abw"], False)
+                bm = self._real_mem_sync_op(info, field, raddr_b, en)
+            else:
+                raddr_b = self._real_mem_raddr(info, decl, st)
+                bm = self._real_mem_op(info, field, raddr_b)
         except _RealMemCycle as exc:
             # hard error: silently stubbing multi-write-port or cyclic
             # memories produces wrong simulation results; the module
