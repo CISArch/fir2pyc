@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -39,7 +40,7 @@ def run_emit(tmp_path: Path, fir_text: str, extra: tuple[str, ...] = ()):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          *extra],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     return out.read_text(), proc.stdout + proc.stderr
@@ -62,7 +63,7 @@ def test_mem_nm_ports(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir),
          "--module", "AXI4RAM", "-o", str(out)],
         check=True, capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     text = out.read_text()
     lines = [ln for ln in text.splitlines()

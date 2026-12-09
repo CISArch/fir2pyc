@@ -11,6 +11,7 @@ Run with:  PYTHONPATH=src python -m pytest tests -q
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +26,7 @@ def emit(tmp_path: Path, fir_text: str, extra: tuple[str, ...] = ()) -> str:
     fir = tmp_path / "dut.fir"
     fir.write_text(fir_text)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          *extra],
@@ -394,7 +395,7 @@ def test_ext_output_forward_reference_is_wired(tmp_path):
     fir = tmp_path / "dut.fir"
     fir.write_text(EXT_FWD_FIR)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     r = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
         capture_output=True, text=True, env=env)
@@ -566,7 +567,7 @@ def test_probe_names_invalid_regex_is_cli_error(tmp_path):
     fir = tmp_path / "dut.fir"
     fir.write_text(PROBE_FIR)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     proc = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          "--probe-names", "["],

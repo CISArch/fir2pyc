@@ -11,7 +11,7 @@ have undefined init -> 0 (x-0 convention, matching the lowering).
 
 from __future__ import annotations
 
-from .fir_parser import (
+from .ast import (
     Connect, Expr, FirType, Inst, Invalidate, MemDecl, MemPort, Module, Node,
     Port, Reg, Skip, When, Wire,
 )

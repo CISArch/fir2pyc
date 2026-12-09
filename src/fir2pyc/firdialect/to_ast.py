@@ -1,7 +1,7 @@
-"""Map the FIRRTL dialect IR onto fir2pyc.fir_parser's AST.
+"""Map the FIRRTL dialect IR onto the shared fir2pyc.ast module AST.
 
-The lowering pipeline is shared with the textual .fir front end, so only the
-AST dataclasses have to be rebuilt.  Translation is allow-list only: _HANDLERS
+The lowering pipeline consumes that AST, so only the dataclasses have to be
+rebuilt from the dialect.  Translation is allow-list only: _HANDLERS
 holds one handler per supported op and every other op raises
 UnsupportedOpError, so new ops are added one at a time, driven by those errors.
 
@@ -14,7 +14,7 @@ invalidate.  chirrtl.* memory ops are outside the allow-list for now.
 
 import re
 
-from ..fir_parser import (
+from ..ast import (
     Circuit, Connect, Expr, FirType, Inst, Invalidate, MemDecl, MemPort, Module,
     Node, Port, Reg, Skip, When, Wire,
 )

@@ -32,7 +32,7 @@ def emit(tmp_path: Path, fir_text: str, extra: tuple[str, ...] = ()):
     fir = tmp_path / "dut.fir"
     fir.write_text(fir_text)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     res = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          *extra],

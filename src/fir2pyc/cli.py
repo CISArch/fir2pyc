@@ -58,9 +58,13 @@ def _csv(text: str) -> tuple:
 
 
 def cmd_parse(args: argparse.Namespace) -> int:
-    from .fir_parser import parse_fir_file
+    from .fir_to_ast import FrontendError, load_circuit
 
-    circuit = parse_fir_file(args.fir)
+    try:
+        circuit = load_circuit(args.fir)
+    except FrontendError as exc:
+        print(f"fir2pyc: error: {exc}", file=sys.stderr)
+        return 2
     n_mod = len(circuit.modules)
     n_stmt = sum(len(m.body) + len(m.ports) for m in circuit.modules.values())
     print(f"OK circuit {circuit.name}: {n_mod} modules, {n_stmt} statements")
@@ -92,7 +96,9 @@ def cmd_emit_mlir(args: argparse.Namespace) -> int:
                              stub_oversized_mems=args.stub_oversized_mems,
                              mem_reg_bank_cap=args.mem_reg_bank_cap,
                              probe_names=args.probe_names,
-                             stub_extmodules=args.stub_extmodules)
+                             stub_extmodules=args.stub_extmodules,
+                             keep_extmodules=args.keep_extmodules,
+                             ext_registered=args.ext_registered)
 
     text = run_with_big_stack(_work)
     with open(args.out, "w") as f:
@@ -102,10 +108,10 @@ def cmd_emit_mlir(args: argparse.Namespace) -> int:
 
 
 def cmd_emit(args: argparse.Namespace) -> int:
-    from .fir_parser import parse_fir, parse_fir_file
+    from .fir_to_ast import FrontendError, load_circuit, load_circuit_text
     from .literal_rewrite import (LiteralRewriteError, parse_rules,
                                   rewrite_literals)
-    from .lower import lower_circuit, reachable_modules
+    from .lower import lower_circuit
 
     class _TopNotFound(Exception):
         pass
@@ -120,7 +126,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
         # Literal rewrites happen on the in-memory source text, so the input
         # file is untouched and the no-flag path is unchanged.
         if not rules:
-            return parse_fir_file(args.fir)
+            return load_circuit(args.fir)
         with open(args.fir, encoding="utf-8") as f:
             text = f.read()
         text = rewrite_literals(text, rules, warn=lambda m: _note("warn", m))
@@ -128,7 +134,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
             if not rule.hits:
                 _note("warn", f"--rewrite-literal: no literal matching "
                               f"{rule.old_text!r} in {args.fir}")
-        return parse_fir(text, source_name=args.fir)
+        return load_circuit_text(text)
 
     def _work() -> str:
         # Whole emit flow (parse + lowering) runs on the big-stack thread.
@@ -159,6 +165,9 @@ def cmd_emit(args: argparse.Namespace) -> int:
     except _TopNotFound as exc:
         print(f"top module {exc.args[0]!r} not found", file=sys.stderr)
         return 1
+    except FrontendError as exc:
+        print(f"fir2pyc: error: {exc}", file=sys.stderr)
+        return 2
     with open(args.out, "w") as f:
         f.write(text)
     n_lines = text.count("\n")
@@ -230,6 +239,14 @@ def main(argv=None) -> int:
                    help="error on unresolved widths instead of defaulting to 1")
     p.add_argument("--stub-extmodules", action="store_true",
                    help="emit constant stubs for FIRRTL extmodules")
+    p.add_argument("--keep-extmodules", type=_csv, default=(),
+                   help="with --stub-extmodules: comma-separated extmodule names "
+                        "(or their pyc symbols) to emit as pyc.ext_module "
+                        "instead of constant stubs")
+    p.add_argument("--ext-registered", type=_csv, default=(),
+                   help="comma-separated extmodule names (or their pyc symbols) "
+                        "whose outputs are all registered: declares every output "
+                        "free of same-cycle dependence on every input")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--mem-reg-bank-cap", type=int, default=64,

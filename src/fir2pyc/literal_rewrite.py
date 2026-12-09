@@ -9,7 +9,40 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .fir_parser import FirParseError, tokenize
+_TOKEN_RE = re.compile(
+    r"""
+    (?P<ws>\s+)
+  | (?P<escname>`[^`\n]+`)
+  | (?P<str>"[^"]*")
+  | (?P<hexnum>0[hbod][0-9a-fA-F_]+)
+  | (?P<num>\d+)
+  | (?P<id>[A-Za-z_][\w$]*)
+  | (?P<sym><=|<-|<|>|\{|\}|\[|\]|\(|\)|,|:|=|@|\.)
+    """,
+    re.X,
+)
+
+
+class FirTokenizeError(Exception):
+    """Text that the FIRRTL tokenizer cannot lex."""
+
+
+def _tokenize(text: str, where: str) -> list:
+    """[(kind, value, start, end)] - start/end are char offsets in text."""
+    toks = []
+    pos = 0
+    while pos < len(text):
+        m = _TOKEN_RE.match(text, pos)
+        if not m:
+            raise FirTokenizeError(
+                f"{where}: cannot tokenize at {text[pos:pos+20]!r}")
+        pos = m.end()
+        if m.lastgroup == "ws":
+            continue
+        toks.append((m.lastgroup, m.group(), m.start(), m.end()))
+    toks.append(("eof", "", len(text), len(text)))
+    return toks
+
 
 _RADIX = {"h": 16, "b": 2, "o": 8, "d": 10}
 
@@ -124,9 +157,9 @@ def _code_end(line: str) -> int:
 def _line_edits(code: str, by_key: dict, warn):
     """[(start, end, text)] replacements for one statement line.
 
-    Raises FirParseError for text the FIRRTL tokenizer cannot lex.
+    Raises FirTokenizeError for text the FIRRTL tokenizer cannot lex.
     """
-    toks = [t for t in tokenize(code, "<rewrite>") if t[0] != "eof"]
+    toks = [t for t in _tokenize(code, "<rewrite>") if t[0] != "eof"]
     edits = []
     for i in range(len(toks)):
         hit = _literal_key(toks, i)
@@ -174,7 +207,7 @@ def rewrite_literals(text: str, rules, warn=None) -> str:
         code, tail = line[:end], line[end:]
         try:
             edits = _line_edits(code, by_key, warn)
-        except FirParseError:
+        except FirTokenizeError:
             skipped += 1  # unlexable line: leave it to the parser
             edits = []
         if not edits:

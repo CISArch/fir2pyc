@@ -6,6 +6,7 @@ comments and longer literals (h1 inside h10/h10040) stay intact.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -41,7 +42,7 @@ def run_emit(tmp_path: Path, fir_text: str, extra=()):
     fir = tmp_path / "dut.fir"
     fir.write_text(fir_text)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     proc = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          *extra],

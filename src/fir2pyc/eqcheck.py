@@ -212,7 +212,7 @@ def _leaf_width(in_leaves, key):
 
 def run(args) -> int:
     from .cli import run_with_big_stack
-    from .fir_parser import parse_fir_file
+    from .fir_to_ast import load_circuit
     from .lower import lower_circuit
 
     module, cycles, seed = args.module, args.cycles, args.seed
@@ -226,7 +226,7 @@ def run(args) -> int:
         pass
 
     def _work():
-        circuit = parse_fir_file(args.fir)
+        circuit = load_circuit(args.fir)
         if module not in circuit.modules:
             raise _NotFound(module)
         # Lower FIRST: evalfir patches decl widths in place on shared types.

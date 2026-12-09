@@ -1,3 +1,7 @@
 # Python bindings for MLIR/CIRCT; the version must match the firtool that
 # produces the generic FIRRTL dialect input.
 circt==1.62.0
+
+# firtool is a binary dependency, not a wheel: install the CIRCT 1.62.0
+# release and point FIRTOOL at it (see README, "前端与依赖").
+
