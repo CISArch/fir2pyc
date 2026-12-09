@@ -53,6 +53,10 @@ def _probe_names(text: str) -> str:
     return text
 
 
+def _csv(text: str) -> tuple:
+    return tuple(x.strip() for x in text.split(",") if x.strip())
+
+
 def cmd_parse(args: argparse.Namespace) -> int:
     from .fir_parser import parse_fir_file
 
@@ -104,7 +108,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                                  stub_oversized_mems=args.stub_oversized_mems,
                                  mem_reg_bank_cap=args.mem_reg_bank_cap,
                                  probe_names=args.probe_names,
-                                 stub_extmodules=args.stub_extmodules)
+                                 stub_extmodules=args.stub_extmodules,
+                                 keep_extmodules=args.keep_extmodules)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
@@ -113,7 +118,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                              stub_oversized_mems=args.stub_oversized_mems,
                              mem_reg_bank_cap=args.mem_reg_bank_cap,
                              probe_names=args.probe_names,
-                             stub_extmodules=args.stub_extmodules)
+                             stub_extmodules=args.stub_extmodules,
+                             keep_extmodules=args.keep_extmodules)
 
     try:
         text = run_with_big_stack(_work)
@@ -152,6 +158,10 @@ def main(argv=None) -> int:
                    help="error on unresolved widths instead of defaulting to 1")
     p.add_argument("--stub-extmodules", action="store_true",
                    help="emit constant stubs for FIRRTL extmodules (bypass black boxes)")
+    p.add_argument("--keep-extmodules", type=_csv, default=(),
+                   help="with --stub-extmodules: comma-separated extmodule names "
+                        "(or their pyc symbols) to emit as pyc.ext_module "
+                        "instead of constant stubs")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--mem-reg-bank-cap", type=int, default=64,

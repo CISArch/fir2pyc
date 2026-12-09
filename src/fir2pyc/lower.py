@@ -403,8 +403,10 @@ class ModuleLower:
                  stub_oversized_mems: bool = False,
                  mem_reg_bank_cap: int = MAX_BANK_DEPTH,
                  probe_names: str = "",
-                 stub_extmodules: bool = False):
+                 stub_extmodules: bool = False,
+                 keep_extmodules: tuple = ()):
         self.stub_extmodules = stub_extmodules
+        self.keep_ext = frozenset(keep_extmodules)
         self.probe_re = compile_probe_names(probe_names)
         self.stub_oversized_mems = stub_oversized_mems
         self.mem_reg_bank_cap = mem_reg_bank_cap
@@ -1905,12 +1907,20 @@ class ModuleLower:
         if ssa is not None:
             return ssa
         info = self.inst_info.get(root)
-        if info is None or (info["module"].ext and self.stub_extmodules):
+        if info is None or self._ext_stubbed(info["module"]):
             return None
         for lf in info["out"]:
             if lf.path == path and not lf.is_clockish:
                 return self._prewire_instance_output(lf)
         return None
+
+    def _ext_stubbed(self, mod) -> bool:
+        return (mod.ext and self.stub_extmodules
+                and mod.name not in self.keep_ext
+                and _ext_symbol(mod) not in self.keep_ext)
+
+    def _ext_kept(self, mod) -> bool:
+        return mod.ext and not self._ext_stubbed(mod)
 
     def _emit_instances_single_pass(self) -> None:
         """Emit instances in dependency order and publish their outputs.
@@ -1925,7 +1935,7 @@ class ModuleLower:
         for iname in order:
             info = self.inst_info[iname]
             ins, outs = info["in"], info["out"]
-            if info["module"].ext and self.stub_extmodules:
+            if info["module"].ext and self._ext_stubbed(info["module"]):
                 self.stats["extmod_inst"] += 1
                 for lf in outs:
                     if lf.is_clockish:
@@ -2521,18 +2531,19 @@ class ModuleLower:
         seen.add(k)
         # A clock/reset produced by an instance (e.g. an ext clock gate) is a
         # real net, not a reference to the primary clock.
-        if not self.stub_extmodules:
-            for cond, val, _rel in lf.drivers:
-                if cond is not None or val is None:
-                    continue
-                peeled = self._peel_ref(val)
-                if peeled is None:
-                    continue
-                root, path = peeled
-                if root in self.inst_info:
-                    ssa = self.inst_out_ssa.get((root, path))
-                    if ssa is not None:
-                        return ssa
+        for cond, val, _rel in lf.drivers:
+            if cond is not None or val is None:
+                continue
+            peeled = self._peel_ref(val)
+            if peeled is None:
+                continue
+            root, path = peeled
+            if root in self.inst_info and (
+                    not self.stub_extmodules
+                    or self._ext_kept(self.inst_info[root]["module"])):
+                ssa = self.inst_out_ssa.get((root, path))
+                if ssa is not None:
+                    return ssa
         # single unconditional passthrough driver?
         passthrough = None
         ok = True
@@ -3765,7 +3776,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   stub_oversized_mems: bool = False,
                   mem_reg_bank_cap: int = MAX_BANK_DEPTH,
                   probe_names: str = "",
-                  stub_extmodules: bool = False) -> str:
+                  stub_extmodules: bool = False,
+                  keep_extmodules: tuple = ()) -> str:
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
@@ -3791,7 +3803,8 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                          note=note, stub_oversized_mems=stub_oversized_mems,
                          mem_reg_bank_cap=mem_reg_bank_cap,
                          probe_names=probe_names,
-                         stub_extmodules=stub_extmodules)
+                         stub_extmodules=stub_extmodules,
+                         keep_extmodules=keep_extmodules)
         ml.child_symbols = symbols
         base_lowers.append(ml)
     # bottom-up: infer children first so their bare-port widths are known
@@ -3878,7 +3891,7 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     emit_errors = []
     ext_emitted = set()
     for ml in lowers:
-        if stub_extmodules or not ml.mod.ext:
+        if ml._ext_stubbed(ml.mod) or not ml.mod.ext:
             continue
         sym = _ext_symbol(ml.mod)
         if sym in ext_emitted:
