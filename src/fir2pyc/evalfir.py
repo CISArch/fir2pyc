@@ -174,7 +174,7 @@ class ModuleEval:
         nxt = {}
         for key, (w, sg, has_reset, init_e, rst_e, _root, kind) in self.reg_meta.items():
             d = self._reg_next(key)
-            if has_reset and reset:
+            if has_reset and self._reset_asserted(rst_e):
                 if init_e is None:
                     nxt[key] = 0
                 else:
@@ -188,6 +188,13 @@ class ModuleEval:
             w = self.reg_meta[k][0]
             self.regs[k] = v & ((1 << w) - 1)
         return outs
+
+    def _reset_asserted(self, rst_e) -> bool:
+        """A register resets while its reset expression is non-zero; a zero
+        literal declares a register that never resets."""
+        if rst_e.kind == "lit":
+            return rst_e.value != 0
+        return self.eval_expr(rst_e, "")[0] != 0
 
     def _outputs(self) -> dict:
         outs = {}
