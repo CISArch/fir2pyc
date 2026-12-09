@@ -1943,14 +1943,14 @@ class ModuleLower:
     def _inst_leaf_ssa(self, root: str, path: str) -> "str | None":
         """SSA for an instance output leaf, creating its wire on demand.
 
-        Returns None for ext-module outputs (never pre-wired) and for paths
-        that are not instance outputs.
+        Returns None for stubbed ext-module outputs and for paths that are
+        not instance outputs.
         """
         ssa = self.inst_out_ssa.get((root, path))
         if ssa is not None:
             return ssa
         info = self.inst_info.get(root)
-        if info is None or info["module"].ext:
+        if info is None or (info["module"].ext and self.stub_extmodules):
             return None
         for lf in info["out"]:
             if lf.path == path and not lf.is_clockish:
@@ -2012,6 +2012,10 @@ class ModuleLower:
                         f"  {', '.join(reslist)} = pyc.instance {args} "
                         f"{callee}{ty}")
                     for lf, ssa_val in zip(outs, reslist):
+                        wssa = self._wire_pending.pop((lf.root, lf.path), None)
+                        if wssa is not None:
+                            self.lines.append(
+                                f"  pyc.assign {wssa}, {ssa_val} : i{max(lf.width, 1)}")
                         self.inst_out_ssa[(lf.root, lf.path)] = ssa_val
                 else:
                     self.lines.append(

@@ -102,3 +102,66 @@ def test_stub_extmodules_bypass(tmp_path):
     assert "pyc.ext_module" not in text
     assert "callee = @SimDTM" not in text
     assert "pyc.constant" in text
+
+
+FIR_CYCLE = """\
+FIRRTL version 1.1.0
+circuit E :
+  extmodule SimDTM :
+    input clk : Clock
+    input reset : UInt<1>
+    input req_ready : UInt<1>
+    output req_valid : UInt<1>
+    output req_bits : UInt<7>
+    output exit : UInt<32>
+
+  module Echo :
+    input clock : Clock
+    input reset : UInt<1>
+    input valid : UInt<1>
+    input bits : UInt<7>
+    output ready : UInt<1>
+    output out : UInt<7>
+    ready <= valid
+    out <= bits
+
+  module E :
+    input clock : Clock
+    input reset : UInt<1>
+    output o : UInt<7>
+    output x : UInt<32>
+    inst m of Echo
+    m.clock <= clock
+    m.reset <= reset
+    inst dd of SimDTM
+    dd.clk <= clock
+    dd.reset <= reset
+    m.valid <= dd.req_valid
+    m.bits <= dd.req_bits
+    dd.req_ready <= m.ready
+    o <= m.out
+    x <= dd.exit
+"""
+
+
+def test_ext_output_read_before_emission_is_prewired(tmp_path):
+    # m and dd form a cycle, so m (declared first) emits before its ext provider
+    fir = tmp_path / "dut.fir"
+    fir.write_text(FIR_CYCLE)
+    out = tmp_path / "dut.mlir"
+    proc = subprocess.run(
+        [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
+         "-o", str(out)],
+        capture_output=True, text=True,
+        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = out.read_text().splitlines()
+    i_m = next(i for i, l in enumerate(lines) if "callee = @Echo" in l)
+    i_dd = next(i for i, l in enumerate(lines) if "callee = @SimDTM" in l)
+    assert i_m < i_dd
+    req_valid = lines[i_dd].split(",", 1)[0].strip().lstrip("%")
+    assign = next(l for l in lines[i_dd:] if l.strip().startswith("pyc.assign ") and l.strip().endswith(f"%{req_valid} : i1"))
+    wire = assign.split()[1].rstrip(",")
+    m_ops = lines[i_m].split("pyc.instance ", 1)[1].split(" {callee")[0].split(", ")
+    assert wire in m_ops, lines[i_m]
