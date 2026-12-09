@@ -2315,7 +2315,7 @@ class ModuleLower:
                     acc = q
                     for pname, pinfo in wports:
                         en, addr = self._memport_en_addr(pname, pinfo)
-                        data = self._memport_data(pinfo, p, w)
+                        data = self._memport_data(pinfo, p, w, acc)
                         hit = self._addr_en_hit(addr, en, i, info["depth"])
                         acc = self._emit_mux(hit, data, acc, w)
                     self.lines.append(f"  pyc.assign {nw}, {acc} : i{w}")
@@ -2337,12 +2337,12 @@ class ModuleLower:
         self.lines.append(f"  {hit} = pyc.and {en}, {eq} : i1, i1 -> i1")
         return hit
 
-    def _memport_data(self, pinfo: dict, field: str, w: int) -> str:
+    def _memport_data(self, pinfo: dict, field: str, w: int, base=None) -> str:
         vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
         use = vals if vals else whole
         if not use:
             return self._const(0, w)
-        ssa, _w, _s = self._fold_pairs(use, w, False)
+        ssa, _w, _s = self._fold_pairs(use, w, False, base)
         return ssa
 
     # ---- real memories (pyc.byte_mem; contract verified against pyCircuit-dev) ----
