@@ -109,7 +109,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                                  mem_reg_bank_cap=args.mem_reg_bank_cap,
                                  probe_names=args.probe_names,
                                  stub_extmodules=args.stub_extmodules,
-                                 keep_extmodules=args.keep_extmodules)
+                                 keep_extmodules=args.keep_extmodules,
+                                 ext_registered=args.ext_registered)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
@@ -119,7 +120,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                              mem_reg_bank_cap=args.mem_reg_bank_cap,
                              probe_names=args.probe_names,
                              stub_extmodules=args.stub_extmodules,
-                             keep_extmodules=args.keep_extmodules)
+                             keep_extmodules=args.keep_extmodules,
+                             ext_registered=args.ext_registered)
 
     try:
         text = run_with_big_stack(_work)
@@ -162,6 +164,10 @@ def main(argv=None) -> int:
                    help="with --stub-extmodules: comma-separated extmodule names "
                         "(or their pyc symbols) to emit as pyc.ext_module "
                         "instead of constant stubs")
+    p.add_argument("--ext-registered", type=_csv, default=(),
+                   help="comma-separated extmodule names (or their pyc symbols) "
+                        "whose outputs are all registered: declares every output "
+                        "free of same-cycle dependence on every input")
     p.add_argument("--stub-oversized-mems", action="store_true",
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--mem-reg-bank-cap", type=int, default=64,
