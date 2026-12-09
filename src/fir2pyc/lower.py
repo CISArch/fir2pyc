@@ -262,12 +262,16 @@ def _prim_type(e: Expr, env) -> FirType:
         return FirType(kind=expr_type(e.args[0], env).kind, width=e.consts[0])
     if op == "tail":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "shl":
         t = expr_type(e.args[0], env)
         return FirType(kind=t.kind, width=t.width + e.consts[0])
     if op == "shr":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "dshl":
         ta, tb = expr_type(e.args[0], env), expr_type(e.args[1], env)
@@ -653,8 +657,19 @@ class ModuleLower:
                 return (root, path)
             return None
 
+        BARE0: set = set()  # leaves that were width-less in the source FIR
+        for _lf in self.leaves.values():
+            try:
+                _bt = self._nav(self.env.types[_lf.root], _lf.path, _lf.root)
+            except (LowerError, KeyError):
+                continue
+            if _bt is not None and _bt.kind in ("uint", "sint") and _bt.width < 0:
+                BARE0.add((_lf.root, _lf.path))
+
         def nom_width(key):
             root, path = key
+            if key in BARE0:
+                return -1  # inferred, not declared: never authoritative
             try:
                 t = self._nav(self.env.types[root], path, root)
                 return t.width if t.kind in ("uint", "sint") else None
@@ -801,7 +816,36 @@ class ModuleLower:
             if _it.kind in ("uint", "sint") and _it.width > 0:
                 _k = (_dn, "")
                 LB[_k] = max(LB.get(_k, -1), _it.width)
-        for _round in range(4):
+        def refresh_types():
+            """Apply current lower bounds to bare decl types and re-type Nodes
+            (definition order), so a node like shr(bare_wire, n) is re-derived
+            once the wire's width is known instead of keeping the clamped
+            width snapshotted while the operand was still bare."""
+            _chg = False
+            for (_r, _p), _w in LB.items():
+                try:
+                    _t = self._nav(self.env.types[_r], _p, _r)
+                except (LowerError, KeyError):
+                    continue
+                if _t.kind in ("uint", "sint") and _t.width < _w:
+                    _t.width = _w
+            for _nm, _dc in self.env.decls.items():
+                if not isinstance(_dc, Node):
+                    continue
+                try:
+                    _nt = expr_type(_dc.expr, self.env)
+                except LowerError:
+                    continue
+                if _nt is not None:
+                    _old = self.env.types.get(_nm)
+                    if _old is None or _old.kind != _nt.kind \
+                            or getattr(_old, "width", None) != _nt.width:
+                        _chg = True
+                    self.env.types[_nm] = _nt
+            return _chg
+
+        refresh_types()  # LB seeds (e.g. init widths) may already resolve nodes
+        for _round in range(16):
             changed = False
             for c in cons:
                 if c[0] == "bits":
@@ -835,7 +879,8 @@ class ModuleLower:
                         if m > LB.get(key, -1):
                             LB[key] = m
                             changed = True
-            if not changed:
+            _rchg = refresh_types()
+            if not changed and not _rchg:
                 break
         import os as _os2
         if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
