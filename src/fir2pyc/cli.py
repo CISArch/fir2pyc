@@ -70,6 +70,37 @@ def cmd_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_emit_mlir(args: argparse.Namespace) -> int:
+    from .firdialect.to_ast import UnsupportedOpError, to_circuit
+    from .firdialect.walk import WalkError, read_generic_file
+    from .lower import lower_circuit
+
+    try:
+        circuit = to_circuit(read_generic_file(args.mlir))
+    except (WalkError, UnsupportedOpError) as exc:
+        print(f"fir2pyc: error: {exc}", file=sys.stderr)
+        return 2
+
+    target = args.module or args.top or circuit.name
+    if target not in circuit.modules:
+        print(f"module {target!r} not found", file=sys.stderr)
+        return 1
+
+    def _work() -> str:
+        return lower_circuit(circuit, target, note=_note,
+                             orphan_width_fallback=(False if args.strict_widths else None),
+                             stub_oversized_mems=args.stub_oversized_mems,
+                             mem_reg_bank_cap=args.mem_reg_bank_cap,
+                             probe_names=args.probe_names,
+                             stub_extmodules=args.stub_extmodules)
+
+    text = run_with_big_stack(_work)
+    with open(args.out, "w") as f:
+        f.write(text)
+    print(f"OK wrote {args.out} ({text.count(chr(10))} lines)")
+    return 0
+
+
 def cmd_emit(args: argparse.Namespace) -> int:
     from .fir_parser import parse_fir, parse_fir_file
     from .literal_rewrite import (LiteralRewriteError, parse_rules,
@@ -188,6 +219,26 @@ def main(argv=None) -> int:
                         "values as ProbeRegistry fields (eager with pycc "
                         "--observe-named=all); empty (default) names nothing")
     p.set_defaults(func=cmd_emit)
+
+    p = sub.add_parser("emit-mlir",
+                       help="lower FIRRTL-dialect MLIR (firtool --parse-only)")
+    p.add_argument("mlir", help="input FIRRTL-dialect .mlir file")
+    p.add_argument("-o", "--out", required=True, help="output .mlir path")
+    p.add_argument("--top", help="top module name (default: circuit name)")
+    p.add_argument("--module", help="lower a single module standalone")
+    p.add_argument("--strict-widths", action="store_true",
+                   help="error on unresolved widths instead of defaulting to 1")
+    p.add_argument("--stub-extmodules", action="store_true",
+                   help="emit constant stubs for FIRRTL extmodules")
+    p.add_argument("--stub-oversized-mems", action="store_true",
+                   help="stub memories deeper than the bank limit (reads 0)")
+    p.add_argument("--mem-reg-bank-cap", type=int, default=64,
+                   help="depth (entries) below which memories become "
+                        "register banks")
+    p.add_argument("--probe-names", type=_probe_names, default="",
+                   metavar="REGEX",
+                   help="attach pyc.name to wires/regs matching REGEX")
+    p.set_defaults(func=cmd_emit_mlir)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "
                        "evalfir golden vs pycc C++ model")
