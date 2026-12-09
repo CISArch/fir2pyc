@@ -2314,6 +2314,8 @@ class ModuleLower:
                 for i, (nw, q) in enumerate(entries):
                     acc = q
                     for pname, pinfo in wports:
+                        if not any(path == p for _c, path, _v, _r in pinfo["writes"]):
+                            continue  # a port that does not write this leaf keeps it
                         en, addr = self._memport_en_addr(pname, pinfo)
                         data = self._memport_data(pinfo, p, w, acc)
                         hit = self._addr_en_hit(addr, en, i, info["depth"])
@@ -2339,10 +2341,9 @@ class ModuleLower:
 
     def _memport_data(self, pinfo: dict, field: str, w: int, base=None) -> str:
         vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
-        use = vals if vals else whole
-        if not use:
+        if not vals:
             return self._const(0, w)
-        ssa, _w, _s = self._fold_pairs(use, w, False, base)
+        ssa, _w, _s = self._fold_pairs(vals, w, False, base)
         return ssa
 
     # ---- real memories (pyc.byte_mem; contract verified against pyCircuit-dev) ----

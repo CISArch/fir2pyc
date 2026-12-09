@@ -129,3 +129,40 @@ def test_sync_mem_nm_entry_address(tmp_path):
     assert "depth = 100" in ops[0] and "(i1, i7, i1, i7, i32, i4," in ops[0], ops[0]
     for name in (raddr, waddr):
         assert not any(x.startswith(name + " = pyc.shli ") for x in lines), name
+
+
+PARTIAL_FIR = """\
+FIRRTL version 1.1.0
+circuit M :
+  module M :
+    input clock : Clock
+    input reset : UInt<1>
+    input en0 : UInt<1>
+    input en1 : UInt<1>
+    input waddr : UInt<2>
+    input d0 : UInt<8>
+    input d1 : UInt<8>
+    input raddr : UInt<2>
+    output q0 : UInt<8>
+    output q1 : UInt<8>
+
+    smem m : { a : UInt<8>, b : UInt<8>} [4]
+
+    read mport r = m[raddr], clock
+    write mport w0 = m[waddr], clock
+    write mport w1 = m[waddr], clock
+    when en0 :
+      w0.a <= d0
+    when en1 :
+      w1.b <= d1
+    q0 <= r.a
+    q1 <= r.b
+"""
+
+
+def test_mem_port_writing_other_field_keeps_leaf(tmp_path):
+    # each write port drives one leaf: 2 leaves x 4 entries address decodes
+    text, _ = run_emit(tmp_path, PARTIAL_FIR)
+    decode = [ln for ln in text.splitlines()
+              if re.search(r"= pyc\.eq %arg\d+, %v\d+ : i2, i2 -> i1", ln)]
+    assert len(decode) == 8, len(decode)
