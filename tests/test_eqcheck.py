@@ -82,7 +82,7 @@ def test_top_level_dynamic_index_write_is_emitted(tmp_path):
     subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
         check=True, capture_output=True, text=True,
-        env={"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(src), "PATH": "/usr/bin:/bin"},
     )
     # the index comparison must reach the mux select, not be folded away
     assert re.search(r"= pyc\.(eq|not) ", out.read_text()), out.read_text()

@@ -11,6 +11,7 @@ Run with:  PYTHONPATH=src python -m pytest tests -q
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +26,7 @@ def emit(tmp_path: Path, fir_text: str, extra: tuple[str, ...] = ()) -> str:
     fir = tmp_path / "dut.fir"
     fir.write_text(fir_text)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          *extra],
@@ -57,41 +58,41 @@ def constants(body: str) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. A connect may precede the `inst` statement it refers to.
+# 1. A two-instance connect cycle.
 #
-# LHS direction must come from the *declaration*, not from whichever caller
-# created the leaf first: `_lhs_leaf_list` used to create the leaf with
-# `is_input=False`, so the instance input was then classified as an output and
-# the connect was dropped as "undrivable".
+# FIRRTL 3.3 requires a declaration before its first use, so both `inst`
+# statements precede the connects that close the cycle.  The cycle still
+# cannot be expressed in SSA, so the lowerer must break exactly one edge with
+# a wire; neither input may fall back to constant 0.
 # ---------------------------------------------------------------------------
 
 CYCLE_FIR = """\
-FIRRTL version 1.1.0
+FIRRTL version 3.3.0
 circuit Top :
   module Mem :
     input clock : Clock
     input reset : UInt<1>
     input in : UInt<8>
     output out : UInt<8>
-    out <= add(in, UInt<8>("h1"))
+    out <= add(in, UInt<8>(1))
 
   module Ldut :
     input clock : Clock
     input reset : UInt<1>
     input in : UInt<8>
     output out : UInt<8>
-    out <= add(in, UInt<8>("h2"))
+    out <= add(in, UInt<8>(2))
 
   module Top :
     input clock : Clock
     input reset : UInt<1>
     output out : UInt<8>
     inst mem of Mem
+    inst ldut of Ldut
     mem.in <= ldut.out
     ldut.in <= mem.out
     mem.clock <= clock
     mem.reset <= reset
-    inst ldut of Ldut
     ldut.clock <= clock
     ldut.reset <= reset
     out <= mem.out
@@ -255,7 +256,8 @@ def test_forward_reference_through_vector_index(tmp_path):
     assert "pyc.constant 0 : i8" not in body, body
 
 
-UNRESET_FIR = """
+UNRESET_FIR = """\
+FIRRTL version 3.3.0
 circuit T :
   module T :
     input clock : Clock
@@ -263,12 +265,17 @@ circuit T :
     input d : UInt<8>
     output q : UInt<8>
     reg r : UInt<8>, clock with :
-      reset => (UInt<1>("h0"), r)
+      reset => (UInt<1>(0), r)
     r <= d
     q <= r
 """
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "firtool 3.3 canonicalises 'reset => (const 0, self)' to a bare "
+    "firrtl.reg, so the never-reset init is no longer visible to the "
+    "dialect front end; the bare-register init-0 convention applies "
+    "(docs/fir-dialect-frontend.md, known differences)"))
 def test_never_reset_reg_tracks_next_during_reset(tmp_path):
     """`reset => (UInt<1>("h0"), x)` marks a register the RTL never resets.
 
@@ -368,12 +375,13 @@ def instance_results_of(body: str, callee: str) -> set:
 # ---------------------------------------------------------------------------
 # 7. ext outputs are deliberately not pre-wired: they are combinationally live
 # on their inputs, so pre-wiring would close same-tick loops through the black
-# box.  A read before the ext instance is emitted therefore folds to 0, which
-# must not happen silently.
+# box.  FIRRTL 3.3 requires the instance before its output is read, and the
+# read must still bind directly to the ext result -- no constant stub and no
+# forwarding wire.
 # ---------------------------------------------------------------------------
 
 EXT_FWD_FIR = """\
-FIRRTL version 1.1.0
+FIRRTL version 3.3.0
 circuit T :
   extmodule Ext :
     input i : UInt<8>
@@ -384,9 +392,9 @@ circuit T :
     input reset : UInt<1>
     input a : UInt<8>
     output q : UInt<8>
-    q <= e.o
     inst e of Ext
     e.i <= a
+    q <= e.o
 """
 
 
@@ -394,7 +402,7 @@ def test_ext_output_forward_reference_is_wired(tmp_path):
     fir = tmp_path / "dut.fir"
     fir.write_text(EXT_FWD_FIR)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     r = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
         capture_output=True, text=True, env=env)
@@ -485,7 +493,7 @@ circuit T :
 # Nested bundles and vectors: probe names must keep the flattened leaf path
 # ('w.x', 'v[0]', 'r.p') attached to the module name with a single dot.
 NESTED_PROBE_FIR = """
-FIRRTL version 1.1.0
+FIRRTL version 3.3.0
 circuit N :
   module N :
     input clock : Clock
@@ -494,8 +502,10 @@ circuit N :
     output q : UInt<8>
     wire w : { x : UInt<8>, y : UInt<4> }
     wire v : UInt<8>[2]
+    wire zero : { p : UInt<8> }
+    zero.p <= UInt<8>(0)
     reg r : { p : UInt<8> }, clock with :
-      reset => (reset, UInt<8>("h0"))
+      reset => (reset, zero)
     w.x <= io.a
     w.y <= io.b.c
     v[0] <= io.a
@@ -566,7 +576,7 @@ def test_probe_names_invalid_regex_is_cli_error(tmp_path):
     fir = tmp_path / "dut.fir"
     fir.write_text(PROBE_FIR)
     out = tmp_path / "dut.mlir"
-    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     proc = subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out),
          "--probe-names", "["],

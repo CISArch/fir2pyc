@@ -20,6 +20,7 @@ Run with:  PYTHONPATH=src python -m pytest tests -q
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -48,7 +49,7 @@ def test_rocket_next_pc_keeps_40_bits(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(ROCKET_FIR),
          "--module", "Rocket", "-o", str(out)],
         check=True, capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     body = out.read_text()
 
@@ -83,7 +84,7 @@ def test_axi4ram_byte_assembly_keeps_8_bit_narrowing(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(ROCKET_FIR),
          "--module", "AXI4RAM", "-o", str(out)],
         check=True, capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     body = out.read_text()
     narrowing = len(re.findall(r"pyc\.trunc %\w+ : i64 -> i8", body))

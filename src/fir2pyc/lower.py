@@ -43,7 +43,7 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 
-from .fir_parser import (
+from .ast import (
     Circuit, Connect, Expr, FirType, Inst, Invalidate, MemDecl, MemPort,
     Module, Node, Port, Reg, Skip, When, Wire,
 )

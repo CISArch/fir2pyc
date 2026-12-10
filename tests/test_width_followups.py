@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -17,7 +18,7 @@ def emit(tmp_path: Path, fir_text: str) -> str:
     subprocess.run(
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "-o", str(out)],
         check=True, capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     return out.read_text()
 

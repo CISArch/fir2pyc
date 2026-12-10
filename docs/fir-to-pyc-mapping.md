@@ -16,8 +16,8 @@
 | --- | --- | --- |
 | 解析 | firtool | FIRRTL 文本 → FIR 方言，并按通用语法重打印 |
 | 结构化 | `walk.py` | circt 绑定遍历 op 树 → `CircuitDecl` |
-| 映射 | `to_ast.py` | 白名单 op → `fir_parser` AST |
-| 降级 | `lower.py` | AST → pyc MLIR（与文本前端共用） |
+| 映射 | `to_ast.py` | 白名单 op → `ast` 模块 AST |
+| 降级 | `lower.py` | AST → pyc MLIR |
 
 ## 模块与端口
 

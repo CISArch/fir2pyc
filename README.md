@@ -1,9 +1,28 @@
 # fir2pyc — FIRRTL 直连 pyc MLIR 导入器（实验）
 
-绕过 firtool+Yosys，把 Chisel 生成的 .fir（FIRRTL 3.x/CHIRRTL）直接 lowering
-成 pyc textual MLIR。动机与可行性结论见工作区 2026-11-11 会话记录。
+把 Chisel 生成的 .fir（FIRRTL 3.3）经 firtool 转成 FIRRTL 方言 MLIR，
+再 lowering 成 pyc textual MLIR（中间不经过 Verilog/Yosys）。动机与可行性
+结论见工作区 2026-11-11 会话记录。
 
-## 状态（2026-11-11 晚三轮，BOOM trim harness 实测）
+## 前端与依赖
+
+只有一条前端：`src/fir2pyc/firdialect/` 读取 firtool `--parse-only
+--mlir-print-op-generic` 的 generic FIRRTL 方言 MLIR，重建
+`src/fir2pyc/ast.py` 的模块 AST，再交给 `lower.py`。`emit` 子命令接受
+`.fir`，内部先跑 firtool；`emit-mlir` 直接接受已经转好的 `.mlir`。
+原先的自写 FIRRTL 文本解析器已删除。
+
+firtool 版本必须与 `circt` Python 绑定一致，当前固定为 **1.62.0**
+（`requirements.txt` 的 `circt==1.62.0`）。可执行文件通过 `FIRTOOL`
+环境变量指定，缺省在 `PATH` 中查找 `firtool`：
+
+    export FIRTOOL=/path/to/firtool-1.62.0/bin/firtool
+
+转换命令固定为：
+
+    firtool --parse-only --mlir-print-op-generic in.fir -o generic.mlir
+
+## 状态（文本前端已删除；以下为 2026-11-11 晚三轮 BOOM trim 实测记录）
 
 - 解析器：BoomTrimHarness.stripped.fir（344k 行 / 571 模块）**100% 解析**，
   与文本行逐关键字对账零丢失。
@@ -105,13 +124,17 @@ Verilator 路径注意：pycc VerilogEmitter 未做 Verilog 关键字保留名�
 
 ```bash
 cd fir2pyc
-# 解析统计
+export FIRTOOL=/path/to/firtool-1.62.0/bin/firtool
+# 解析统计（内部经 firtool -> 方言 MLIR）
 python3 -m src.fir2pyc.cli parse <file.fir>
 # 单模块发射 + 工具链验证
 python3 -m src.fir2pyc.cli emit <file.fir> --module <Mod> -o out.mlir
 pyc-opt out.mlir -o /dev/null
 # 全电路（层级 instance，自底向上推断）
 python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> [--stub-oversized-mems] -o top.mlir
+# 直接吃 firtool 的 generic 方言 MLIR
+firtool --parse-only --mlir-print-op-generic <file.fir> -o generic.mlir
+python3 -m src.fir2pyc.cli emit-mlir generic.mlir --top <Top> -o top.mlir
 # 批量叶子模块 emit+pyc-opt
 python3 tools/masstest.py <file.fir>
 # 命名探针（wire/reg 叶子 -> pyc.name -> pycc ProbeRegistry）
@@ -120,7 +143,8 @@ python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> \
 ```
 
 pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-opt}`。
-发射契约：`docs/pyc_emit_contract.md`（631 行，全部实测）。
+发射契约：`docs/pyc_emit_contract.md`（631 行，全部实测）。pytest 用最小
+`PATH` 启动 CLI，所以跑测试前同样要设置 `FIRTOOL`。
 
 ### 命名探针（--probe-names）
 
@@ -133,7 +157,10 @@ pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-o
 
 ## 架构
 
-- `src/fir2pyc/fir_parser.py` — FIRRTL 3.3.0 文本解析器（行式 + 缩进块）
+- `src/fir2pyc/firdialect/{walk,to_ast,ir}.py` — FIRRTL 方言前端（circt
+  绑定读 generic MLIR，白名单 op -> AST）
+- `src/fir2pyc/ast.py` — 与 lowering 共享的模块 AST
+- `src/fir2pyc/fir_to_ast.py` — `.fir` -> firtool -> 方言前端的入口
 - `src/fir2pyc/lower.py` — lowering 引擎：
   - 类型拍平（flip XOR）+ 聚合/向量/bundle 展开
   - last-connect-wins 折叠 + 双向聚合 connect（FIRRTL 3 flipped 成员反向）

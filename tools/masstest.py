@@ -14,9 +14,8 @@ import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from fir2pyc.fir_parser import (  # noqa: E402
-    Inst, MemDecl, MemPort, When, parse_fir_file,
-)
+from fir2pyc.ast import Inst, MemDecl, MemPort, When  # noqa: E402
+from fir2pyc.fir_to_ast import load_circuit  # noqa: E402
 
 
 def _has_inst_or_mem(stmts) -> bool:
@@ -51,7 +50,7 @@ def main() -> int:
         if a == "--check":
             check_cycles = int(sys.argv[i + 3])
     outdir.mkdir(parents=True, exist_ok=True)
-    circuit = run_with_big_stack(lambda: parse_fir_file(fir))
+    circuit = run_with_big_stack(lambda: load_circuit(fir))
     names = []
     for n, m in circuit.modules.items():
         if m.ext:

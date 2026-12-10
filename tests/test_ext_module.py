@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 FIR = """\
-FIRRTL version 1.1.0
+FIRRTL version 3.3.0
 circuit E :
   extmodule plusarg_reader :
     output out : UInt<32>
@@ -37,16 +38,16 @@ circuit E :
     output o2 : UInt<32>
     inst gg of EICG_wrapper
     gg.in <= clock
-    gg.test_en <= UInt<1>(0h0)
-    gg.en <= UInt<1>(0h1)
+    gg.test_en <= UInt<1>(0)
+    gg.en <= UInt<1>(1)
     inst pr of plusarg_reader
     inst dd of SimDTM
     dd.clk <= gg.out
     dd.reset <= reset
-    dd.debug.req.ready <= UInt<1>(0h0)
-    dd.debug.resp.valid <= UInt<1>(0h0)
-    dd.debug.resp.bits.data <= UInt<32>(0h0)
-    dd.debug.resp.bits.resp <= UInt<2>(0h0)
+    dd.debug.req.ready <= UInt<1>(0)
+    dd.debug.resp.valid <= UInt<1>(0)
+    dd.debug.resp.bits.data <= UInt<32>(0)
+    dd.debug.resp.bits.resp <= UInt<2>(0)
     o1 <= pr.out
     o2 <= dd.exit
 """
@@ -60,7 +61,7 @@ def emit(tmp_path: Path) -> str:
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     return out.read_text()
@@ -95,7 +96,7 @@ def test_stub_extmodules_bypass(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "--stub-extmodules", "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     text = out.read_text()
@@ -153,7 +154,7 @@ def test_ext_output_read_before_emission_is_prewired(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     lines = out.read_text().splitlines()
@@ -175,7 +176,7 @@ def test_keep_extmodules_with_stub(tmp_path):
          "--stub-extmodules", "--keep-extmodules", "SimDTM,plusarg_reader",
          "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     text = out.read_text()
@@ -223,7 +224,7 @@ def test_keep_extmodules_approximates_regular_instance_clock(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "--stub-extmodules", "--keep-extmodules", "SimDTM", "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     text = out.read_text()
@@ -241,7 +242,7 @@ def test_keep_extmodules_prewires_kept_output_in_cycle(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "--stub-extmodules", "--keep-extmodules", "SimDTM", "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     lines = out.read_text().splitlines()
@@ -304,7 +305,7 @@ def test_regular_instance_cycle_stays_prewired_under_extmodule_flags(tmp_path):
             [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
              *flags, "-o", str(out)],
             capture_output=True, text=True,
-            env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+            env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
         )
         assert proc.returncode == 0, proc.stderr
         lines = out.read_text().splitlines()
@@ -325,7 +326,7 @@ def test_ext_registered_emits_comb_cut(tmp_path):
         [sys.executable, "-m", "fir2pyc.cli", "emit", str(fir), "--top", "E",
          "--ext-registered", "SimDTM", "-o", str(out)],
         capture_output=True, text=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env={**os.environ, "PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
     )
     assert proc.returncode == 0, proc.stderr
     lines = out.read_text().splitlines()

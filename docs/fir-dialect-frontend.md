@@ -1,8 +1,9 @@
 # FIRRTL-dialect front end
 
-Alternate front end for fir2pyc: take the FIRRTL dialect MLIR that CIRCT emits,
-rebuild the AST used by `fir2pyc.fir_parser`, and reuse the existing lowering
-pipeline unchanged.
+The front end of fir2pyc: take the FIRRTL dialect MLIR that CIRCT emits,
+rebuild the AST defined in `fir2pyc.ast`, and reuse the existing lowering
+pipeline unchanged. `emit` on a `.fir` file runs firtool first to produce
+this MLIR.
 
 Input is FIRRTL 3.3.0 only (`/tmp/rocket_3.3.0.fir`, 555 modules). The 1.1.0
 dump is legacy and is not part of the acceptance path.
@@ -47,8 +48,9 @@ Field names are recovered from the operand's bundle type via `fieldIndex`.
 | --- | --- |
 | `src/fir2pyc/firdialect/walk.py` | circt bindings walk to `CircuitDecl` |
 | `src/fir2pyc/firdialect/ir.py` | dialect-level IR (ops, types, modules) |
-| `src/fir2pyc/firdialect/to_ast.py` | `CircuitDecl` to `fir_parser.Circuit` |
-| `src/fir2pyc/cli.py` | `emit-mlir` subcommand |
+| `src/fir2pyc/firdialect/to_ast.py` | `CircuitDecl` to `ast.Circuit` |
+| `src/fir2pyc/fir_to_ast.py` | `.fir` -> firtool -> `CircuitDecl` -> `ast.Circuit` |
+| `src/fir2pyc/cli.py` | `emit` (with firtool) and `emit-mlir` subcommands |
 
 ## Op whitelist policy
 
@@ -72,6 +74,8 @@ Ops without hardware meaning (`firrtl.assert`, `firrtl.printf`,
 ## Known differences from the textual front end
 
 - `reset => (const 0, self)` arrives as a plain `firrtl.reg`; firtool has
-  already normalised the "never resets" idiom away.
+  already normalised the "never resets" idiom away, so its init expression is
+  gone. The textual front end used that init as the register's cycle-0 value;
+  the dialect front end falls back to the bare-register 0 convention.
 - `firrtl.invalidvalue` is a value, not a statement.
 - Width inference is unchanged: bare `!firrtl.uint` means "unknown".
