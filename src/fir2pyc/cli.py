@@ -125,20 +125,21 @@ def main(argv=None) -> int:
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--allow-stubbed-mems", action="store_true",
                    help="emit even if a memory field could not be mapped to "
-                        "pyc.byte_mem (>=2 write ports, comb read->write "
-                        "cycle) or a module failed to emit; those are "
-                        "replaced by constant-0 stubs. Default: refuse and "
-                        "exit 1, so a degraded model is never written silently")
+                        "pyc.async_mem_nm (>64 read ports) or a module "
+                        "failed to emit; those are replaced by constant-0 "
+                        "stubs. Default: refuse and exit 1, so a degraded "
+                        "model is never written silently")
     p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
                    help="depth (entries) below which memories become "
-                        "register banks; deeper ones become pyc.byte_mem")
+                        "register banks; deeper ones become pyc.async_mem_nm")
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "
                        "evalfir golden vs pycc C++ model")
     p.add_argument("fir", help="input .fir file")
     p.add_argument("--module", required=True,
-                   help="module to check (leaf modules: no inst/mem)")
+                   help="module to check (leaf modules: no inst; with the "
+                        "default --vs evalfir also no mem)")
     p.add_argument("--cycles", type=int, default=20,
                    help="simulation cycles (default 20; cycle 0 is a reset "
                         "cycle and is not compared for regreset modules)")
@@ -152,9 +153,21 @@ def main(argv=None) -> int:
                    help="comma-separated substrings: only input leaves "
                         "whose MLIR name matches one get random stimulus, "
                         "others are driven 0 (large-IO modules)")
+    p.add_argument("--vs", choices=("evalfir", "reg-bank"),
+                   default="evalfir",
+                   help="reference for the comparison. evalfir (default): the "
+                        "Python golden evaluator, leaf modules only. reg-bank: "
+                        "the same module lowered a second time with every "
+                        "memory forced into a bank of registers, for modules "
+                        "whose memories are lowered to pyc.async_mem_nm "
+                        "(the golden evaluator refuses any module with a "
+                        "memory). Both models get identical stimulus through "
+                        "the same driver and every output leaf is compared "
+                        "cycle by cycle")
     p.add_argument("--golden-only", action="store_true",
                    help="run only the evalfir golden evaluator and dump the "
-                        "cycle-by-cycle value trace (no pycc/C++ comparison)")
+                        "cycle-by-cycle value trace (no pycc/C++ comparison; "
+                        "evalfir mode only)")
     p.add_argument("--max-print", type=int, default=5,
                    help="max mismatching cycle/ports to print (default 5)")
     p.add_argument("--workdir",

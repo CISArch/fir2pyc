@@ -2,7 +2,10 @@
 
 日期：2026-11-12
 对象：`/tmp/boom_trim.fir`（BOOM trim harness）3 个代表性叶模块（等价性已 285/285 全 PASS）
-工具链：pycc @ `pyCircuit-dev/.pycircuit_out/toolchain/install/bin/pycc`（LLVM 19.1.7）
+工具链：pycc @ `pyCircuit-dev/.pycircuit_out/toolchain/install/bin/pycc`（LLVM 19.1.7；11 月工具链位置，现为 `$PYCIRCUIT_ROOT/.pycircuit_out/toolchain/install/`）
+
+> **2026-12-13 注记**：本文是 2026-11-12 的测量记录，数字对应当时的 pycc 构建与 C++ 接口。
+> 驱动用的 `comb()` / `tick()` / `commit()` 已在上游 `5e3848f`（12-01）移除，当前接口为 `eval()` / `tick_sample()` / `tick_commit()`（时钟每沿各需一次 sample/commit，见 `docs/pyc_emit_contract.md` §7.2–7.3）；复测时驱动需按新接口改写，吞吐数字不可直接与本记录对比。
 编译：`g++ (GCC) 11.5.0 -std=c++20 -O2 -ftemplate-depth=4096`
 主机：INTEL(R) XEON(R) GOLD 6530，32 核，128GB RAM；计时均串行独占
 产物：`/tmp/perf/`（`<M>_{sopt,nosopt}/` 各含 model.mlir / gen.cpp / perf_driver.cpp / perf_runner）

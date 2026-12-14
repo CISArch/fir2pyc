@@ -1,9 +1,10 @@
 # pyc textual MLIR 发射契约（手写 IR 导入器规范）
 
-> 适用 checkout：`pyCircuit-dev`（dev 分支，checkout 038eead9；pyc4.0 / 0.40）。
-> 工具链：`/home/lidongzhe/pycircuit-workspace/pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-opt}`（LLVM/MLIR 19）。
-> 本文档所有语法行均用该 `pyc-opt` 实际解析验证过（`pyc-opt <file> -o /dev/null; echo $?` 退出码 0），来源已逐条标注。
-> 参考实现：`verilog2pyc/v2p/irgen.py`（能发射可运行 MLIR 的现成导入器）。
+> 原始验证基线：`pyCircuit-dev`（2026-11-11，pyc4.0 / 0.40）；**2026-12-13 已同步当前合并工具链（`pyCircuit` `merge/dev-into-fir2pyc`）的两项重大接口变更**：
+> 1. `pyc.byte_mem` 已在上游 `4cf5d0f` 删除，由 `pyc.async_mem_nm`（N 读口 × M 写口、字节寻址、组合读同步写、无 reset 端）替代（见 §3.16）。
+> 2. C++ 模型驱动接口 `comb()` / `tick()` / `commit()` 已在上游 `5e3848f` 删除，由 `eval()` / `tick_sample()` / `tick_commit()` 替代（见 §7.2–7.3、§8）。
+> 工具链：`$PYCIRCUIT_ROOT/.pycircuit_out/toolchain/install/bin/{pycc,pyc-opt}`（LLVM/MLIR 19）。
+> 参考实现：`src/fir2pyc/lower.py` 与 `src/fir2pyc/eqcheck.py`。
 
 ## 0. 三十秒速查
 
@@ -22,7 +23,7 @@ module attributes {pyc.top = @Top, pyc.frontend.contract = "pycircuit"} {
 验证命令：
 
 ```bash
-PYC=/home/lidongzhe/pycircuit-workspace/pyCircuit-dev/.pycircuit_out/toolchain/install/bin
+PYC="$PYCIRCUIT_ROOT/.pycircuit_out/toolchain/install/bin"
 $PY/pyc-opt top.mlir -o /dev/null          # 仅解析+内置 verifier（最快语法检查）
 $PY/pycc    top.mlir --emit=none           # 完整默认 pass 管线（含前端契约检查），不发输出
 ```
@@ -337,12 +338,24 @@ ZERO_METRICS = ('{"ast_node_count":0,"collection_count":0,"collection_instance_c
 
 见 §2.4。要点重申：`{callee = @Sym, name = "inst_name"}`，操作数/结果序严格对齐 callee 签名，functional-type 收尾。
 
-### 3.16 存储器：pyc.byte_mem / pyc.sync_mem / pyc.sync_mem_dp
+### 3.16 存储器：pyc.async_mem_nm（当前） / pyc.sync_mem / pyc.sync_mem_dp
+
+> **2026-12-10 变更**：原 `pyc.byte_mem` 已在上游 `4cf5d0f` 删除，由 `pyc.async_mem_nm` 替代（`src/fir2pyc/lower.py` 已全面迁移）。
 
 ```
-byte_mem（异步读已提交数组 + 同步写）：
-  %rd = pyc.byte_mem %clk, %rst, %raddr, %wvalid, %waddr, %wdata, %wstrb
-        {depth = <字节数> : i64, name = "m1"} : iAddrBits, iData, iStrbBits
+async_mem_nm（字节寻址，N 读口组合读 × M 写口同步写，无 reset 端）：
+  %r0, ..., %r{R-1} = pyc.async_mem_nm %ren0, ..., %ren{R-1}, %raddr0, ..., %raddr{R-1},
+        %wvalid0, ..., %wvalid{W-1}, %waddr0, ..., %waddr{W-1},
+        %wdata0, ..., %wdata{W-1}, %wstrb0, ..., %wstrb{W-1}, %clk
+        {depth = <字节数>, rd_ports = R, wr_ports = W, name = "m1"（可选）, init = "..."（可选）,
+         operandSegmentSizes = array<i32: R, R, W, W, W, W, 1>}
+        : (i1, ..., iAddr, ..., i1, ..., iAddr, ..., iData, ..., iStrb, ..., !pyc.clock) -> (iData, ...)
+
+fir2pyc 实际发射的样子（Rocket `AXI4RAM_mem_1`，通用形式）：
+  %v372 = "pyc.async_mem_nm"(%v79, %v113, %v319, %v371, %v320, %v319, %arg0)
+        {depth = 33554432, name = "AXI4RAM_mem_1", rd_ports = 1, wr_ports = 1,
+         operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>} : (i1, i25, i1, i25, i8, i1, !pyc.clock) -> i8
+
 sync_mem（1R1W，读数据打一拍寄存）：
   %rd = pyc.sync_mem %clk, %rst, %ren, %raddr, %wvalid, %waddr, %wdata, %wstrb
         {depth = <条目数> : i64, name = "m2"} : iAddrBits, iData, iStrbBits
@@ -350,21 +363,22 @@ sync_mem_dp（2R1W，双读口输出都寄存）：
   %r0, %r1 = pyc.sync_mem_dp %clk, %rst, %ren0, %raddr0, %ren1, %raddr1,
         %wvalid, %waddr, %wdata, %wstrb
         {depth = <条目数> : i64, name = "m3"} : iAddrBits, iData, iStrbBits
+sync_mem_nm（N 读口寄存读 × M 写口；read_mode=forward 返回新数据，否则 old-data）：
+  %r0, ..., %r{R-1} = pyc.sync_mem_nm <与 async_mem_nm 相同的 6 组操作数>, %clk
+        {depth = <字节数>, rd_ports = R, wr_ports = W, read_mode = "forward"（默认）, name = ..., init = ...}
+        : (...) -> (iData, ...)
 ```
 
-三个全部实测通过解析（`pyc-opt` 退出码 0，探针文件 `/tmp/pyc_contract_probe/mem2.mlir`）。规则（verifier PYCOps.cpp:1091-1208 + 契约 pass）：
+`pyc.async_mem_nm` 契约规则（`compiler/mlir/include/pyc/Dialect/PYC/PYCOps.td` `PYC_AsyncMemNMOp`、`PYCOps.cpp AsyncMemNMOp::verify`、`runtime/cpp/pyc_async_mem.hpp`，2026-12-13 对照源码）：
 
-- 操作数序固定：`clk, rst, [ren,] raddr...`，写侧固定为 `wvalid, waddr, wdata, wstrb`。
-- 类型段 `: iAddr, iData, iStrb`（raddr 型、rdata 型、wstrb 型；**没有 `->`**——rdata 类型已含在列表第 2 项）。多结果 op（sync_mem_dp）结果绑定写 `%r0, %r1 =`。
-- `wstrb` 宽度必须 = `ceil(data_width/8)`（字节选通）。
-- **`depth` 单位不同**：byte_mem 以**字节**计（DEPTH in bytes），sync_mem/sync_mem_dp 以**条目**计（verifier 错误消息明示 "depth (bytes)" vs "depth (entries)"）。
-- **`name` 属性必需**（PYC942）：`[A-Za-z_][A-Za-z0-9_]*`、模块内唯一、不与端口名撞（PYC943~945）。
-- 读延迟语义：
-  - `byte_mem`：**组合读**已提交数组（本拍边沿前看到旧值，write-first 更新发生在 tick 后），写 posedge 生效。v2p 全部存储器降为 byte_mem + 外套 `pyc.reg` 实现同步读（memgen.py:1-16 docstring：`pyc.sync_mem` old-data-only 所以不用）。
-  - `sync_mem`：读数据寄存一拍（RD_LATENCY=1）。
-- `pyc.sync_mem_2w` / `pyc.sync_mem_nm`（memgen.py 里出现）**不在本分支 dialect 里**，是其他实验分支的 op——本分支手写 IR 不要用。
-- **byte_mem 无 INIT**：上电全 0；带初值存储器请先降级成寄存器堆或 reg+mux（v2p 的 `--memory-map` 路线）。
-- v2p 字节写选通合并模板（memgen.py:201-224）：额外发一份「读写地址旧值」的 byte_mem（shadow read），按位 mask 合并 `old | (wdata & bitmask)` 后写回，使 per-bit WR_EN 退化成 per-byte strb 仍保语义。
+- 操作数段顺序固定：`rens[R], raddrs[R], wvalids[W], waddrs[W], wdatas[W], wstrbs[W], clk`（**`clk` 在最后，且没有 `rst` 操作数**），配合 `operandSegmentSizes = array<i32: R, R, W, W, W, W, 1>`。
+- 端口数与位宽（verifier 强制）：`rd_ports` 在 `1..64`、`wr_ports > 0`，且各段操作数个数与结果个数分别等于 `R` / `W`；所有 `raddr`/`waddr` 同为一种整数类型；`wdata` 与各 `rdata` 同型，位宽必须 `> 0` 且为 8 的倍数；`wstrb` 宽度严格等于 `data_width / 8`；`depth`（字节）必须 `> 0`。
+- **`depth` 单位不同**：`async_mem_nm`/`sync_mem_nm` 以**字节**计（字索引需按字段字节步长缩放），`sync_mem`/`sync_mem_dp` 以**条目**计。
+- `name` 为**可选**字符串属性（提供了就不能为空）。`byte_mem` 时代"必需且 PYC942~945"的约束不再适用于此 op；手写 IR 仍建议给出以便调试。
+- `init` 为**可选**字符串属性（`4cf5d0f` 起支持可选存储器初值）；不给出时上电全 0。
+- 读/写语义（`pyc_async_mem.hpp` 头部注释）：读口 `k` 返回 `ren[k] ? mem[raddr[k] ...] : 0`，按小端从连续字节拼出；读观察到**写前**的旧数组（old-data RDW）；写口在时钟有效沿按编号顺序生效，同地址冲突**高编号写口胜出**，`wstrb` 为相对 `waddr` 的字节使能；地址按低位索引，越界字节读为 0。
+- CHIRRTL `infer` 口直接异步读，`read` 口复用寄存后的 `addr_q` 保持与寄存器组一致（不用 `sync_mem_nm`）。
+- `sync_mem`：读数据寄存一拍（RD_LATENCY=1）。
 
 ### 3.17 pyc.fifo / pyc.async_fifo / pyc.cdc_sync（简要）
 
@@ -491,45 +505,45 @@ pycc 成功后 stderr 打一行 `stats: state_policy=..., regs=N (M bits), ... m
 
 ## 7. 生成 C++ 的编译与驱动（runtime API）
 
-### 7.1 编译命令（实测通过）
+### 7.1 编译命令（当前工具链）
 
 ```bash
-g++ -O2 -std=c++17 \
+# 注：使用 GCC 11 且开 -O2 时请加 -fno-ipa-sra（绕过 GCC 11 对宽变参 concat 的 IPA-SRA 误编译）；
+# 或改用 -O1 / clang++ -O2。大模块需加大 -ftemplate-depth（如 65536）。
+g++ -O2 -fno-ipa-sra -std=c++20 -ftemplate-depth=65536 \
     -I<out-dir> \
-    -I/home/lidongzhe/pycircuit-workspace/pyCircuit-dev/.pycircuit_out/toolchain/install/include \
-    <out-dir>/*.cpp drv.cpp \
-    /home/lidongzhe/pycircuit-workspace/pyCircuit-dev/.pycircuit_out/toolchain/install/lib64/libpyc4_runtime.a \
+    -I"$PYCIRCUIT_ROOT/.pycircuit_out/toolchain/install/include" \
+    drv.cpp \
     -o sim
 ```
 
 ### 7.2 模型 API（`namespace pyc::gen`，struct 名 = top 符号名）
 
+> **2026-12-10 变更**：旧接口 `comb()` / `tick()` / `commit()` 已在上游 `5e3848f` 移除，当前使用 `eval()` / `tick_sample()` / `tick_commit()`。
+
 ```cpp
-#include "Top.hpp"
+#include "gen.cpp"                          // 或分文件模式下的 Top.hpp
 pyc::gen::Top dut;                          // 各端口是成员 Wire<N>
 dut.clk  = pyc::cpp::Bits<1>{0};
 dut.x    = pyc::cpp::Bits<4>{3};
+dut.eval();                                 // 组合求值（输出 Wire 在此刷新）
 uint32_t v = dut.out.value();               // 读端口值
-dut.comb();                                 // 组合求值（输出 Wire 在此刷新）
-dut.tick();                                 // posedge：采样 D
-dut.commit();                               // 发布 Q
-// 内部另有 eval()/step()/tick_compute()/negedge_update() 等分层 API；驱动层只用 comb/tick/commit
+dut.tick_sample();                          // 采样当前时钟电平与 D 输入
+dut.tick_commit();                          // 提交状态更新
 ```
 
-### 7.3 每拍周期（必须严格按此序；出处 `verilog2pyc/v2p/cpp_runner_template.cpp:25-40` 与 README）
+### 7.3 每拍周期（当前接口；出处 `src/fir2pyc/eqcheck.py` 与 `BOOM/dcache/tb_*.cpp`）
 
 ```cpp
 static void Clock(Dut& dut) {
-  dut.comb();                        // D 随新输入收敛
-  dut.clk = pyc::cpp::Bits<1>{1};
-  dut.tick(); dut.commit();          // 上升沿采样/发布
-  dut.comb();                        // 输出线刷新（必须！否则读到旧值）
-  dut.comb();                        // 再 comb 一次：wire/assign 反馈链定点收敛
+  // 边沿检测记录上一个时钟电平，低电平与高电平各需一次 sample/commit：
   dut.clk = pyc::cpp::Bits<1>{0};
-  dut.tick(); dut.commit();          // negedge 记账（commit 是 no-op，保不变量）
-  dut.comb();                        // 重发布
+  dut.eval(); dut.tick_sample(); dut.tick_commit();   // 下降沿记账
+  dut.clk = pyc::cpp::Bits<1>{1};
+  dut.eval(); dut.tick_sample(); dut.tick_commit();   // 上升沿采样并提交
+  dut.eval();                                         // 发布新状态对应的组合输出
 }
-// 一个仿真周期 = Drive → comb → posedge tick/commit → comb → comb → negedge tick/commit → comb
+// 一个仿真周期 = Drive 输入 → eval() → 采样预边沿输出 → Clock(dut)
 ```
 
 ### 7.4 现成 runner 模板
@@ -589,7 +603,7 @@ module attributes {pyc.top = @Top, pyc.frontend.contract = "pycircuit"} {
 | `pycc demo.mlir --emit=cpp --out-dir=out_cpp` | 退出码 0；产出 `Counter.hpp/.cpp Top.hpp/.cpp manifest.json cpp_compile_manifest.json` |
 | `g++ ... out_cpp/*.cpp drv.cpp lib64/libpyc4_runtime.a -o sim && ./sim` | `cycle 0: out=11` / `cycle 1: out=22` / `cycle 2: out=29`（=1^10, 2^20, 3^30，功能正确） |
 
-驱动程序（`drv.cpp`，§7.3 周期）：
+驱动程序（`drv.cpp`，§7.3 周期，已更新为 `eval/tick_sample/tick_commit` 接口）：
 
 ```cpp
 #include <cstdio>
@@ -600,10 +614,10 @@ int main() {
   dut.rst = pyc::cpp::Bits<1>{1};
   dut.en  = pyc::cpp::Bits<1>{1};
   auto cyc = [&]() {
-    dut.comb();
-    dut.clk = pyc::cpp::Bits<1>{1}; dut.tick(); dut.commit();
-    dut.clk = pyc::cpp::Bits<1>{0}; dut.tick(); dut.commit();
-    dut.comb();
+    dut.eval();
+    dut.clk = pyc::cpp::Bits<1>{0}; dut.eval(); dut.tick_sample(); dut.tick_commit();
+    dut.clk = pyc::cpp::Bits<1>{1}; dut.eval(); dut.tick_sample(); dut.tick_commit();
+    dut.eval();
   };
   cyc(); cyc();                    // 复位 2 拍
   dut.rst = pyc::cpp::Bits<1>{0};
@@ -615,17 +629,17 @@ int main() {
 ## 9. 陷阱清单（每条都实测踩过）
 
 1. **常量字面量**：只发 `0..2^N-1` 无符号十进制；负数（`-1`→15）与超宽（300→44）都会被静默截成错误值。
-2. **端口名撞生成方法**：`step`/`comb`/`eval`/`tick`/`commit` 等撞 C++ 方法，pycc 不报错、编译才炸；命名前查 §7.5。
+2. **端口名撞生成方法**：`eval`/`tick_sample`/`tick_commit`/`pyc_register_probes` 等撞 C++ 方法时，pycc 会用 `NameTable::unique()` 改名并在 `trace_port(member, "canon")` 中给出权威映射（见 `eqcheck.py`）。
 3. **concat 参数序**：MSB-first；Yosys LSB-first 数组要 reverse。
 4. **mux 参数序**：`sel, then-value, else-value`；Yosys $mux A/B 相反。
 5. **extract**：`msb` 给了就必须 `== lsb + width - 1`；单 bit 只给 `lsb`。
 6. **wire 多驱动**：一条 wire 一个 assign；Verilog 路直接拒绝。
 7. **instance 忘 `name`**：PYC941/PYC974 硬失败。
-8. **mem 忘 `name` / depth 单位搞混**：byte_mem depth 是字节、sync_mem 是条目（PYC942 / verifier）。
-9. **本分支没有 `sync_mem_2w`/`sync_mem_nm`/`!pyc.bits`**；别从其他分支文档抄。
+8. **mem depth 单位搞混**：`async_mem_nm`/`sync_mem_nm` depth 是字节、`sync_mem`/`sync_mem_dp` 是条目（verifier）。
+9. **`pyc.byte_mem` 已在上游 `4cf5d0f` 删除**：统一使用 `pyc.async_mem_nm`（`rd_ports`∈1..64, `wr_ports`≥1, `clk` 在末尾且无 `rst`；`name`/`init` 为可选属性）。`pyc.sync_mem_nm` 现已在本分支 dialect 内（带 `read_mode` 属性）。
 10. **func 契约属性缺一个**（PYC901~952）整条管线失败；metrics 必须是合法 JSON object 且字段名精确。
 11. **yield 用了区域外的值**：comb 体内结果必须在区域内重算。
 12. **vector 常量**：没有 `pyc.constant : vector<...>`，用 `v_broadcast` 构造。
-13. **复位 tie-off**：设计复位是数据 i1，原语 rst 接恒 0 的 `!pyc.reset`；别把设计 rst 直接接进每个 reg 的 rst 端（会把无复位状态清掉、丢 byte_mem 写）。
+13. **复位 tie-off**：设计复位是数据 i1，带 `rst` 的原语（`pyc.reg`/`sync_mem*`）其 rst 接恒 0 的 `!pyc.reset`；别把设计 rst 直接接进每个 reg 的 rst 端（会把无复位状态清掉）。`async_mem_nm` 没有 rst 端。
 14. **pyc.constant 不能做 vector**；`pyc.reg` 结果/Verilog 发射要求标量（C++ 发射支持 vector reg）。
-15. **lib 路径是 `install/lib64/`** 不是 `install/lib/`；C++ 最低 `-std=c++17`。
+15. **编译选项**：C++ 推荐 `-std=c++20`；GCC 11 `-O2` 下须加 `-fno-ipa-sra` 绕过宽变参 `concat` 误编译。

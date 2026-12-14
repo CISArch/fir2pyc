@@ -1,7 +1,13 @@
 # fir2pyc 等价对拍：Rocket 核整核（pyc MLIR → pycc Verilog 对 firtool 参考）
 
-日期：2026-11-27 ～ 2026-11-29（2026-11-30 整理进本目录）
-对象：`/tmp/rk_verify/archive/pycc_rocket_20261127`。下文所有相对路径都相对于这个目录。
+> **2026-12-14 归档审校与更新**：
+> - 原 `/tmp/rk_verify/archive/pycc_rocket_20261127`（及 `20261201`）中的历史生成物（旧版 `Rocket_cur.{mlir,v}`、旧 `byte_mem` 时代 `ICache_cur.mlir`、残缺的 `reference/` 与 `runtime/`）以及 `/tmp/rk_verify/` 下 ~15 GB 临时构建目录**已失效并清理**。
+> - 经当前 `fir2pyc` + `pycc`（`411051f`，`regs=294 / 4764 bits`，已消除 11 月文档 1.6 节提到的常数/死寄存器差异）重新生成 DUT 并完整复验后，**有效的 SoC 级锁步验证基础设施已自包含归档至 `rocket/soc_lockstep/`**（一键复现：`bash rocket/soc_lockstep/verify_all.sh`，从 `TestHarness.stripped.fir` 现场生成 `firtool -O=debug` golden 与当前 `fir2pyc + pycc` DUT，零历史产物依赖）。
+> - 当前重验结果（2026-12-14）：原始 5 个裸机用例（6,001,427 拍）+ 2 个故障注入对照组全部通过；同时接入了 5 个官方公开 `riscv-software-src/riscv-tests`（commit `61d7d48`）小基准（`towers`、`multiply`、`median`、`vvadd`、`qsort`），全部自检 `tohost=1` 且与 `firtool` golden 逐拍 1100 字节抽头零差异 + 1 MB 主存逐字一致。
+
+---
+
+以下为 2026-11-27 ～ 2026-11-29 历史记录（原路径 `/tmp/rk_verify/archive/pycc_rocket_20261127` 已归档/清理）：
 
 - FIRRTL 源：`input/Rocket.sa.fir`（Rocket 核，RV64IMAC，无 FPU / RoCC）。SoC 级另用 `input/TestHarness.stripped.fir`。
 - DUT：fir2pyc 发射的 pyc MLIR `pycc_out/Rocket_cur.mlir`（`pyc.top = @Rocket`）→ pycc `--emit=verilog` → `pycc_out/Rocket_cur.v` ＋ `runtime/pyc_*.v`。pycc 选项见 `pycc_out/Rocket_cur.v.stats.json`：`state_opt_policy = off`，`logic_depth_limit = 1024`（实际最大 264）。寄存器 369 个 / 5414 位。发射和 pycc 的命令行没有留在归档里；发射对应 README“用法”里的 `emit <file.fir> --top Rocket`。

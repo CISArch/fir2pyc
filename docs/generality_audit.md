@@ -83,18 +83,13 @@ grep 覆盖的名称（`Boom/TageTable/CSRFile/Rocket/Rename/PredRename/DecodeUn
   且只有 eqcheck 能发现。
 - 设计调参默认值，正确性风险未在 note 中计数。
 
-### 2.3 byte_mem 单写口限制：深内存多写口静默 stub
-- lower.py:1731-1732：同一字段 >1 写口 → `_RealMemCycle` → 捕获后
-  `reads tied 0, writes dropped`（lower.py:1818-1826/1848-1853，仅 note）。
-- 深度 >1024 的多写口存储（如双口 Tag/Data array）在第三设计上会**静默失去
-  存储语义**；reg-bank 路径（≤1024）多写口是正确的（decl 序 mux fold）。
-  阈值两侧语义能力不一致，是按 BOOM/Rocket 内存形状（≤1024 或单写口）调的。
+### 2.3 byte_mem 单写口限制：深内存多写口静默 stub → **[已解决，2026-12-10]**
+- 历史现象（2026-11-12）：同一字段 >1 写口 → `_RealMemCycle` → 静默 `reads tied 0, writes dropped`。
+- **当前状态**：2026-12-10 已迁移至 `pyc.async_mem_nm`（支持 N 读口 × M 写口，读口上限 64；`pyc.byte_mem` 已在上游删除），多写口与读写同址均正常映射；唯一无法映射情形（读口 >64）默认拒绝 emit（exit 1），不再静默降级。
 
-### 2.4 emit 失败 stub 回退：管道连续性 > 显式失败
-- lower.py:2822-2889：任一模块 emit 抛 LowerError → 该模块替换为常量 0 stub，
-  全电路继续。对已知两设计这换来了"全顶层可编译"；对任意新设计，一条 stderr
-  `[emit_error]` 之外**没有任何失败信号**，仿真结果静默错误。属策略取舍而非
-  bug，但默认值对新设计不保守（建议聚合为退出码/汇总告警）。
+### 2.4 emit 失败 stub 回退：管道连续性 > 显式失败 → **[已解决，2026-12-07]**
+- 历史现象（2026-11-12）：任一模块 emit 抛 LowerError → 静默替换为常量 0 stub、退出码 0。
+- **当前状态**：`lower_circuit(allow_stubbed_mems=False)` 默认拒绝任何降级对象（包括存储器 stub 与模块 `emit_error` stub），打印清单并以 exit 1 失败、不写输出文件；仅显式传 `--allow-stubbed-mems` 时才放行。见 [fix_20261207.md](fix_20261207.md) §7。
 
 ### 2.5 【实测发现的语义 bug】SInt mux 结果扩宽零扩展（lower.py:2352）
 - 代码：`return self._extend(ssa, otw, False, w, signed)` —— mux 结果恒按
@@ -105,9 +100,11 @@ grep 覆盖的名称（`Boom/TageTable/CSRFile/Rocket/Rename/PredRename/DecodeUn
   负立即数被零扩展进 32 位 → `golden=0xfffffc38 vs cpp=0x00000c38`。
   BOOM 285/285、Rocket 抽样均未命中该模式——**两设计对拍通过≠语义正确**，
   是本次审计"过拟合"最直接的实证。
-- 已验证修复（/tmp 补丁副本，未改仓库）：
-  `_extend(ssa, otw, ot.kind == "sint", w, signed)`；Mini3 复现 FAIL→PASS、
-  ImmGenWire FAIL→PASS、riscv-mini CSR/Control PASS、Rocket 6 叶 PASS（零回归）。
+- 修复**已进仓库**（2026-12-13 核实：`lower.py` `_resolve_prim` 的 mux 分支现为
+  `self._extend(ssa, otw, ot.kind == "sint", w, signed)`）。当初的验证是在 `/tmp`
+  补丁副本上做的：Mini3 复现 FAIL→PASS、ImmGenWire FAIL→PASS、riscv-mini
+  CSR/Control PASS、Rocket 6 叶 PASS（零回归）。**riscv-mini 复现件不在仓库里**，
+  仓库也没有针对这一行的回归测试——需要补。
 
 ## 3. 上游缺陷 workaround 核验（任务 §c）
 
@@ -116,7 +113,7 @@ grep 覆盖的名称（`Boom/TageTable/CSRFile/Rocket/Rename/PredRename/DecodeUn
 | `sext<64 倍数>` 绕过（lower.py:2680-2702） | `from_s and from_w % 64 == 0`（**纯宽度结构**） | ✓ 非名称键控；README 记为 pycc `sext<65,64>` 运行时缺陷 |
 | 常量 >64 位 concat 拆分（lower.py:1943） | 值位宽 | ✓ 结构键控 |
 | emit 失败 stub（lower.py:2822） | 任意 LowerError | ✓ 结构键控（策略问题见 §2.4） |
-| F2P_TRACE/F2P_DEBUG 钩子 | 7 处中 **4 处按 `mod.name=='TageTable'` 过滤**（588/598/705/759），3 处通用（1883/1967/2019） | 调试专用、零行为影响；但在第三设计上 `F2P_DEBUG` 对这 4 处**无输出**（含 707 行 `'_tag_T_3'`、762-766 行 tag/ghist/update 信号名过滤） |
+| F2P_TRACE/F2P_DEBUG 钩子 | 7 处中 **4 处按 `mod.name=='TageTable'` 过滤**（588/598/705/759），3 处通用（1883/1967/2019） | 调试专用；在第三设计上 `F2P_DEBUG` 对这 4 处**无输出**（含 707 行 `'_tag_T_3'`、762-766 行 tag/ghist/update 信号名过滤）。**已于 2026-12-11 全部删除**：7 处连同函数内的 `import os`/`import traceback` 一起移除，`propagate_bits` 被 hooks 截断的 docstring 恢复完整。删除后单元测试 57/57 通过。 |
 
 ## 4. FIRRTL 特性覆盖缺口（第三个设计会撞上的）
 
@@ -178,37 +175,26 @@ ImmGenWire 失败最小化为 30 行复现（/tmp/f2p_repro/mini3.fir 模式）�
 ImmGenWire/复现 FAIL→PASS；CSR/Control（riscv-mini）与 Rocket 6 个叶模块
 （IntXbar、NonSyncResetSynchronizer×2、SimpleClockGroupSource、
 ClockGroupAggregator、ClockGroup）补丁后全 PASS，零回归。
-（修复仅验证于 /tmp 副本，仓库未动。）
+（上述修复已于后续合入 `src/fir2pyc/lower.py:2880`，但仓库中尚未补写对应的单元测试。）
 
-**总体判定**：结构与解析层通用性良好（第三设计零适配全过 emit/opt）；
-语义层存在 1 个被两设计侥幸覆盖的真 bug（§2.5，已给最小修复）与 3 处
-设计调参默认值（§2.1-2.3）；FIRRTL 覆盖缺口集中在 attach/analog、新式 mem、
-probe、多时钟、readwrite 口与 FixedPoint。
+**总体判定（2026-12-13 更新）**：结构与解析层通用性良好（第三设计零适配全过 emit/opt）；原审计指出的 1 个语义 bug（§2.5）与 2 处静默降级问题（§2.3/§2.4）以及调试钩子硬编码均已修复；剩余 2 处设计调参默认值（§2.1 `ORPHAN_FB`、§2.2 `_wire_dep_order` 4000 叶阈值）与 FIRRTL 特性覆盖缺口（attach/analog、新式 mem、probe、多时钟、readwrite 口、FixedPoint）仍开放。
 
-## 6. 泛化建议（按收益/风险排序）
+## 6. 泛化建议（按收益/风险排序，含 2026-12-13 处置状态）
 
-1. **修 lower.py:2352**（一行，已验证）：mux 结果按 `ot.kind=="sint"` 扩展。
-   合入前建议跑一次 BOOM 285 叶全量对拍回归（本审计只抽测了 Rocket 6 叶）。
-2. **ORPHAN_FB 语义修正**（lower.py:2779-2815）：让 `orphan_width_fallback`
+1. **[已合入，缺回归单测]** 修 `lower.py` mux 结果按 `ot.kind=="sint"` 扩展（现位于 `lower.py:2880`；建议在 `tests/` 补写针对该路径的单测）。
+2. **[开放] ORPHAN_FB 语义修正**：让 `orphan_width_fallback`
    形参真正生效；全电路模式默认改为"孤儿宽度>0 个 → 显式失败（或至少
    note 汇总 + 非零告警退出）"，置 1 降级保留为显式 `--orphan-fallback`。
    同步修正 CLI 帮助与代码注释互相矛盾的 "sound/unsound" 表述。
-3. **wire 排序阈值改为"计数的近似"**（lower.py:1609）：>4000 时仍排序但改用
+3. **[开放] wire 排序阈值改为"计数的近似"**：>4000 时仍排序但改用
    增量/缓存策略，或至少 note("dep_order_skipped") 计数暴露风险；文档写明
    大叶模块可能需要手动分段验证。
-4. **byte_mem 多写口**：>1 写口字段先尝试按 decl 序 fold 成单写口（复用
-   reg-bank 的 fold 逻辑），真正不支持再 stub；stub 时在 `emit` 返回值/退出
-   码层面可见（目前仅 stderr note）。
-5. **emit 失败 stub 聚合上报**：`lower_circuit` 结束时若有 `emit_errors`
-   非空，输出汇总并在 CLI 层给非零退出码（或 `--strict` 旗标），避免新设计
-   静默拿到常量 0 模型。
-6. **调试钩子去名化**（lower.py:588/598/705/759）：`F2P_TRACE`/`F2P_DEBUG`
-   的模块过滤改为 `F2P_MOD=<name>` 环境变量；`'_tag_T*'` 等信号名过滤改为
-   `F2P_SIG=<substr>`。纯调试体验改进，零行为风险。
-7. **dshl 口径统一**：evalfir 与 lower 用同一移位量宽度钳制（或都不钳、
+4. **[已解决，2026-12-10] 存储器多写口**：已迁至 `pyc.async_mem_nm`（N×M 端口），不可映射情形默认拒绝（exit 1）。
+5. **[已解决，2026-12-07] emit 失败 stub 聚合上报**：默认 `allow_stubbed_mems=False`，有 stub 即汇总并 exit 1。
+6. **[已解决，2026-12-11] 调试钩子去名化**：7 处 `F2P_TRACE`/`F2P_DEBUG` 钩子已全部删除。
+7. **[开放] dshl 口径统一**：evalfir 与 lower 用同一移位量宽度钳制（或都不钳、
    超 MAX_WIDTH 显式报错），消除 golden/model 宽度口径分叉。
-8. **FIRRTL 覆盖路线**（按第三设计出现概率排序）：`readwrite` mport 读、
+8. **[开放] FIRRTL 覆盖路线**（按第三设计出现概率排序）：`readwrite` mport 读、
    新式 `mem` 块语句、多时钟（至少"每 reg 绑自己的 clock"而非 primary）、
    attach/analog（显式拒绝亦可，但需在文档列明）、evalfir 补 `validif`。
-9. 小项：清理 lower.py:2077-2079 死代码；修 stats 双计（2890/2893）；
-   masstest/eqcheck 默认工具链路径改为相对工作区解析或必须显式传入。
+9. **[已解决]** stats 双计与 `eqcheck` 默认工具链路径解析均已于 2026-12-07 修复（见 [fix_20261207.md](fix_20261207.md) §2、§7）。
