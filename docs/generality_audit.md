@@ -1,5 +1,7 @@
 # fir2pyc 通用性审计（design-specific 硬编码 vs. 通用性）
 
+> 本文审计的是已删除的文本前端（fir_parser.py），保留作历史记录。
+
 日期：2026-11-12 · 范围：`src/fir2pyc/{fir_parser,lower,evalfir,eqcheck,cli}.py`、`tools/masstest.py`
 方法：全量通读 + 名称/常量 grep 逐条分类 + 第三设计（riscv-mini Tile.fir）实测。
 性质：只读审计，未改动任何源文件（验证补丁在 /tmp 副本上完成，见 §5）。

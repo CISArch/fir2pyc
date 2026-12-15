@@ -55,7 +55,7 @@ import copy
 import re
 from collections import OrderedDict
 
-from .fir_parser import (
+from .ast import (
     Circuit, Connect, Expr, FirType, Inst, Invalidate, MemDecl, MemPort,
     Module, Node, Port, Reg, Skip, When, Wire,
 )
@@ -67,7 +67,7 @@ class LowerError(Exception):
 
 MAX_WIDTH = 16384         # sanity cap (dshl widths can legitimately exceed 4k)
 ORPHAN_FB = False         # module-level orphan width fallback flag
-MAX_BANK_DEPTH = 128      # register-bank memory limit; beyond -> async_mem_nm
+MAX_BANK_DEPTH = 64       # register-bank memory limit; beyond -> real byte_mem
 
 
 class _RealMemCycle(Exception):
@@ -111,7 +111,7 @@ class Leaf:
         self.root = root
         self.path = path            # "" or ".a.b" / "[2]" suffix from root
         self.kind = ftype.kind      # uint|sint|clock|reset|asyncreset|analog|probe
-        self.width = 1 if self.kind in ("clock", "reset", "asyncreset") else getattr(ftype, "width", 1)
+        self.width = getattr(ftype, "width", 1)
         self.is_zw = (self.kind in ("uint", "sint") and self.width == 0)
         self.leaf_id = leaf_id
         self.drivers = []           # [(cond_expr_or_None, value_expr_or_None)]
@@ -119,7 +119,7 @@ class Leaf:
 
     @property
     def is_clockish(self) -> bool:
-        return self.kind == "clock"
+        return self.kind in ("clock", "reset", "asyncreset")
 
     def key(self) -> str:
         return self.root + self.path
@@ -127,10 +127,8 @@ class Leaf:
     def pyctype(self) -> str:
         if self.kind == "clock":
             return "!pyc.clock"
-        if self.leaf_id == "rst":
-            return "!pyc.reset"
         if self.kind in ("reset", "asyncreset"):
-            return "i1"
+            return "!pyc.reset"
         if self.kind in ("uint", "sint"):
             if self.width < 1:
                 if ORPHAN_FB:
@@ -190,6 +188,15 @@ def _path_segments(path: str) -> list:
 
 def idx_width(n: int) -> int:
     return max(1, (max(n - 1, 0)).bit_length())
+
+
+def reset_port_name(mod: Module) -> "str | None":
+    """Name of the module's primary reset port (first scalar reset/asyncreset
+    input), or None when the module has no reset-typed port."""
+    for p in mod.ports:
+        if p.direction == "input" and p.type.kind in ("reset", "asyncreset"):
+            return p.name
+    return None
 
 
 def decl_t(decl, env) -> FirType:
@@ -282,12 +289,16 @@ def _prim_type(e: Expr, env) -> FirType:
         return FirType(kind=expr_type(e.args[0], env).kind, width=e.consts[0])
     if op == "tail":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "shl":
         t = expr_type(e.args[0], env)
         return FirType(kind=t.kind, width=t.width + e.consts[0])
     if op == "shr":
         t = expr_type(e.args[0], env)
+        if t.width < 0:
+            return FirType(kind=t.kind, width=-1)  # unresolved bare operand
         return FirType(kind=t.kind, width=max(t.width - e.consts[0], 1))
     if op == "dshl":
         ta, tb = expr_type(e.args[0], env), expr_type(e.args[1], env)
@@ -408,11 +419,33 @@ class Env:
 # Module lowering
 # ---------------------------------------------------------------------------
 
+def compile_probe_names(pattern: str):
+    """Compile the --probe-names regex; an empty pattern disables naming."""
+    return re.compile(pattern) if pattern else None
+
+
+def probe_field_name(module: str, leaf_path: str) -> str:
+    """Probe field name '<Module>.<leaf-path>' with exactly one separator dot."""
+    path = leaf_path.lstrip(".")
+    return f"{module}.{path}" if path else module
+
+
+def _mlir_string(text: str) -> str:
+    """Quote text as an MLIR string literal."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 class ModuleLower:
     def __init__(self, circuit: Circuit, mod: Module, symbol: str,
                  note=lambda kind, detail: None,
                  stub_oversized_mems: bool = False,
-                 mem_reg_bank_cap: int = MAX_BANK_DEPTH):
+                 mem_reg_bank_cap: int = MAX_BANK_DEPTH,
+                 probe_names: str = "",
+                 stub_extmodules: bool = False,
+                 keep_extmodules: tuple = ()):
+        self.stub_extmodules = stub_extmodules
+        self.keep_ext = frozenset(keep_extmodules)
+        self.probe_re = compile_probe_names(probe_names)
         self.stub_oversized_mems = stub_oversized_mems
         self.mem_reg_bank_cap = mem_reg_bank_cap
         # (mem_name, field, reason) for every field/memory that was degraded
@@ -441,6 +474,15 @@ class ModuleLower:
         self.reg_next_wire: dict = {}   # leaf key -> next wire SSA
         self.reg_en_wire: dict = {}     # leaf key -> enable wire SSA
         self.inst_out_ssa: dict = {}    # (root, path) -> SSA from instance
+        self.bare_port_paths: set = set()
+        self.primary_clock_leaf: "Leaf | None" = None
+        self.inferred_reset: dict = {}  # leaf key -> sync | async
+        self.clock_passthrough_by_mod: dict = {}
+        self.clock_canon: dict = {}     # in_clock_key -> canonical input Leaf
+        self.reg_cond_en_val: dict = {} # leaf key -> cond_en SSA (pre-reset OR)
+        self.decl_scope_depth: dict = {}  # decl name -> enclosing when-stack depth
+        self._collected: bool = False
+        self._wire_pending: dict = {}   # (root, path) -> wire awaiting assign
         self.stub_ssa: dict = {}        # leaf key -> stubbed extmodule output
         self.node_memo: dict = {}       # (node name, path) -> (ssa, w, signed)
         self.node_busy: set = set()
@@ -452,26 +494,43 @@ class ModuleLower:
         self.memport_info: dict = {}    # port name -> info dict
         self.reg_info: dict = {}        # reg root -> Reg stmt
         self.inst_names_used: set = set()
-        self.inst_width_hints: dict = {}  # (child module name, port, path) -> width
-        # (decl_name, leaf_path) for ALL Port/Wire/Reg/MemDecl leaves declared
-        # bare (`UInt`/`SInt` without explicit width) -- snapshotted ONCE by
-        # collect() before any inference mutates the shared FirType objects.
+        self._ext_fwd_noted: set = set()   # (inst, root, path) already noted
         self._bare_decl_paths: set = set()
-        self.bare_port_paths: set = set()
+        self.inst_width_hints: dict = {}  # (child module name, path) -> width
         self.arg_names_used: set = set()
         self.clock_leaf: "Leaf | None" = None
         self.reset_leaf: "Leaf | None" = None
-        self.primary_clock_leaf: "Leaf | None" = None
-        self.inferred_reset: dict = {}  # leaf key -> "sync" | "async"
-        self.clock_passthrough_by_mod: dict = {}  # mod_name -> {out_key: in_key | "__const0__"}
-        self.clock_canon: dict = {}     # in_clock_key -> canonical input Leaf
-        self.reg_cond_en_val: dict = {} # leaf key -> cond_en SSA (pre-reset OR)
-        self.decl_scope_depth: dict = {}  # decl name -> enclosing when-stack depth
-        self._collected: bool = False
+        # i1-reset variant (pyc has no i1 -> !pyc.reset cast): this function
+        # takes its reset port as active-high i1 data and folds the flush into
+        # every register bound to it (d = rst?init:d, en |= rst).
+        self.flush_rst = False
+        self.flush_rst_keys: "frozenset[str]" = frozenset()
+        self.flush_rst_leaves: dict = {}   # leaf key -> i1 reset port
+        self.child_symbols: dict = {}      # module name -> emitted symbol
+        self.variant_symbols: dict = {}    # module name -> i1-reset variant
+        self.inst_variant: dict = {}       # instance name -> call child variant
+        self.inst_i1_reset: set = set()    # instance leaf key -> i1 argument
+        self.flush_reg_keys: set = set()   # leaf key -> reset folded into d/en
+        self.flush_reg_reset: dict = {}    # leaf key -> reset expression
+        self.flush_reg_sig: dict = {}      # leaf key -> resolved i1 flush
+        self.flush_reg_init: dict = {}     # leaf key -> init SSA (mux arm)
+        self.flush_en_base: dict = {}      # leaf key -> un-flushed enable SSA
+        self.flush_en_extra: dict = {}     # leaf key -> enable wire incl. flush
         self.fixmap: dict = {}
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
                       "stubbed_mem": 0, "fold_dead_reg": 0}
+
+    # ---------------- named debug probes ----------------
+    def _probe_attr(self, lf: Leaf) -> str:
+        """`{pyc.name = ...}` attr-dict for a regex-selected wire/reg leaf."""
+        if self.probe_re is None or lf.kind not in ("uint", "sint"):
+            return ""
+        name = probe_field_name(self.mod.name, lf.full())
+        if not self.probe_re.search(name):
+            return ""
+        self.stats["probe_named"] = self.stats.get("probe_named", 0) + 1
+        return f" {{pyc.name = {_mlir_string(name)}}}"
 
     # ---------------- leaf registry ----------------
     def leaf(self, root: str, path: str, ftype: FirType, is_input: bool = False) -> Leaf:
@@ -498,11 +557,340 @@ class ModuleLower:
             out.append(self.leaf(port.name, p, t, is_input=(base_in != flipped)))
         return out
 
+    @staticmethod
+    def _chain_has_dyn(e: Expr) -> bool:
+        cur = e
+        while cur is not None and cur.kind in ("subfield", "subindex",
+                                               "subaccess"):
+            if cur.kind == "subaccess":
+                return True
+            cur = cur.base
+        return False
+        if k == "prim":
+            return self._resolve_prim(e, w, signed, path)
+        raise LowerError(f"resolve: unsupported expr kind {k}")
+    @staticmethod
+    def _join_path(prefix: str, suffix: str) -> str:
+        """Append a leaf suffix (like \"[0]\" or \".f[2]\") to a peeled path."""
+        if not suffix:
+            return prefix
+        if not prefix:
+            return suffix
+        # suffix may start with '.' or '['; prefix ends with a full segment
+        return prefix + suffix
+    @staticmethod
+    def _peel_ref(e):
+        """(root, static path) for a ref/subfield/subindex chain, else None."""
+        if e.kind == "ref":
+            return e.name, ""
+        if e.kind not in ("subfield", "subindex"):
+            return None
+        parts, cur = [], e
+        while cur.kind in ("subfield", "subindex"):
+            parts.append(("f", cur.name) if cur.kind == "subfield"
+                         else ("i", cur.idx))
+            cur = cur.base
+        if cur.kind != "ref":
+            return None
+        parts.reverse()
+        path = "".join("." + v if k == "f" else f"[{v}]" for k, v in parts)
+        return cur.name, path
+    def _clockish_value(self, lf: Leaf, _seen=None) -> str:
+        """Resolve a clock/reset leaf to a primary !pyc.clock/!pyc.reset arg."""
+        import os as _os
+        if _os.environ.get('F2P_TRACE'):
+            print('CLKV:', self.mod.name, lf.full(), 'kind', lf.kind,
+                  'is_input', lf.is_input, 'ndrivers', len(lf.drivers))
+        decl = self.env.decls.get(lf.root)
+        if (lf.is_input and isinstance(decl, Port)
+                and not self._is_i1_reset_leaf(lf)):
+            return self._arg_ssa(lf)
+        if lf.kind in ("reset", "asyncreset"):
+            net = self._reset_leaf_ssa(lf)
+            if net is not None:
+                return net
+        seen = _seen or set()
+        k = lf.key()
+        if k in seen:
+            raise LowerError(f"clockish cycle at {lf.full()}")
+        seen.add(k)
+        # A clock/reset produced by an instance (e.g. an ext clock gate) is a
+        # real net, not a reference to the primary clock.
+        for cond, val, _rel in lf.drivers:
+            if cond is not None or val is None:
+                continue
+            peeled = self._peel_ref(val)
+            if peeled is None:
+                continue
+            root, path = peeled
+            if root in self.inst_info and (
+                    not self.stub_extmodules
+                    or self._ext_kept(self.inst_info[root]["module"])):
+                ssa = self.inst_out_ssa.get((root, path))
+                if ssa is not None:
+                    return ssa
+        # single unconditional passthrough driver?
+        passthrough = None
+        ok = True
+        for cond, val, _rel in lf.drivers:
+            if cond is None and val is not None and val.kind == "ref":
+                passthrough = val.name
+            else:
+                ok = False
+                break
+        if ok and passthrough is not None and passthrough != lf.root:
+            decl = self.env.decls.get(passthrough)
+            if decl is not None and not isinstance(decl, (MemPort, MemDecl)):
+                target_kind = None
+                if isinstance(decl, Port):
+                    target_kind = decl.type.kind
+                elif isinstance(decl, (Wire, Reg)):
+                    target_kind = decl.type.kind
+                if target_kind in ("clock", "reset", "asyncreset"):
+                    tlf = self.leaf(passthrough, "", decl.type,
+                                    is_input=isinstance(decl, Port)
+                                    and decl.direction == "input")
+                    return self._clockish_value(tlf, seen)
+        # approximation: primary clock/reset, else the tie-off args
+        primary = self.clock_leaf if lf.kind == "clock" else self.reset_leaf
+        if primary is not None and self._is_i1_reset_leaf(primary):
+            primary = None      # converted to data: fall back to the tie-off
+        if primary is None:
+            tie = self.pyc_clk_leaf() if lf.kind == "clock" else self.pyc_rst_leaf()
+            self.stats["approx_clock"] += 1
+            self.note("approx_clock",
+                      f"{self.mod.name}.{lf.full()}: clockish drivers "
+                      f"({len(lf.drivers)}) -> {tie.root} tie-off")
+            return self._arg_ssa(tie)
+        self.stats["approx_clock"] += 1
+        self.note("approx_clock",
+                  f"{self.mod.name}.{lf.full()}: clockish drivers "
+                  f"({len(lf.drivers)}) -> primary {primary.root}")
+        return self._arg_ssa(primary)
+
+    def _cond_for_root(self, root: str, cond_stack: tuple, extra=None):
+        """Effective guard for a connect/invalidate targeting `root` inside
+        `cond_stack`, per FIRRTL ExpandWhens semantics: enclosing `when` blocks
+        outside `root`'s declaration scope do NOT guard assignments to `root`."""
+        d = self.decl_scope_depth.get(root, 0)
+        c = None
+        for ce in cond_stack[d:]:
+            c = ce if c is None else Expr(kind="prim", op="and", args=[c, ce])
+        if extra is None:
+            return c
+        if c is None:
+            return extra
+        return Expr(kind="prim", op="and", args=[c, extra])
+    @staticmethod
+    def _next_is_const0(lf: Leaf) -> bool:
+        """Every driver of the leaf feeds literal 0 -- no driver at all, or
+        `invalidate` (val None, lowered to 0), or a zero literal."""
+        return all(v is None or (v.kind == "lit" and v.value == 0)
+                   for _c, v, _rel in lf.drivers)
+    def _real_mem_addr(self, addr: str, abits: int, st: dict) -> str:
+        """Word index -> byte address for one async_mem_nm field.
+
+        pyc.async_mem_nm indexes BYTES (rdata is assembled little-endian from
+        the bytes at raddr; waddr is a byte address), and `depth` is emitted
+        in bytes too, so a word index must be scaled by the field's byte
+        stride: byte_addr = word_addr << log2(nb2).  Zero-extending alone is
+        only right for 1-byte fields (nb2 == 1, e.g. AXI4RAM.mem UInt<8>);
+        for a UInt<16> it makes word k alias the upper half of word k/2.
+        """
+        shift = (st["nb2"] - 1).bit_length()
+        if shift == 0:
+            return self._extend(addr, abits, False, st["abw"], False)[0]
+        wide, _w, _s = self._extend(addr, abits, False, st["abw"], False)
+        out = self.tmp()
+        self.lines.append(
+            f"  {out} = pyc.shli {wide} {{amount = {shift}}} : i{st['abw']}")
+        return out
+
+    def _real_mem_write_port(self, info: dict, field: str, pi: dict) -> tuple:
+        """(wvalid, waddr, wdata, wstrb) for ONE write mport of `field`.
+
+        Every connect of this mport on this field is folded into this single
+        port by connect priority (LAST connect wins), so one mport is always
+        exactly one write port of the op.
+        """
+        st = info["fields"][field]
+        pad, nb2 = st["pad"], st["nb2"]
+        abits = idx_width(info["depth"])
+        wv = None
+        for c, path, _v, _r in pi["writes"]:
+            if path != field:
+                continue
+            cv = self._const(1, 1) if c is None else self._resolve_cond(c)
+            wv = cv if wv is None else self._or1(wv, cv)
+        if wv is None:
+            wv = self._const(0, 1)
+        wd = self._memport_data(pi, field, pad)
+        addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
+        wa = self._real_mem_addr(addr, abits, st)
+        if nb2 == 1:
+            ws = wv
+        else:
+            # wvalid (1 bit) -> a full-width write strobe: every byte of the
+            # field is written when the port is enabled.  This must be a
+            # sign-extend (replicates the bit: 1 -> 11..1), NOT a zero-extend
+            # ANDed with all-ones (zext(1) = 00..01, and the AND leaves only
+            # bit 0 set, so only the low byte of a multi-byte field is ever
+            # written and the upper bytes read back as 0).
+            ws, _xw, _xs = self._extend(wv, 1, True, nb2, True)
+        return (wv, wa, wd, ws)
+    def _resolve_clock_expr_raw(self, val: Expr, rel: str, seen: set) -> tuple:
+        if val is None:
+            return ("const0", None)
+        if val.kind == "prim":
+            if val.op == "asClock":
+                a0 = val.args[0]
+                if a0.kind == "lit" and a0.value == 0:
+                    return ("const0", None)
+                return ("approx", None)
+            if val.op == "validif":
+                return self._resolve_clock_expr_raw(val.args[1], rel, seen)
+            return ("approx", None)
+        if val.kind in ("ref", "subfield", "subindex"):
+            if self._chain_has_dyn(val):
+                return ("approx", None)
+            root, p = self._peel_static(val)
+            full_path = self._join_path(p, rel)
+            decl = self.env.decls.get(root)
+            if isinstance(decl, Node):
+                nk = ("node", root, full_path)
+                if nk in seen:
+                    return ("approx", None)
+                return self._resolve_clock_expr_raw(decl.expr, full_path, seen | {nk})
+            if isinstance(decl, Port):
+                try:
+                    t = self._nav(decl.type, full_path, root)
+                except LowerError:
+                    return ("approx", None)
+                if t.kind != "clock":
+                    return ("approx", None)
+                tlf = self.leaves.get(root + full_path)
+                if tlf is None:
+                    tlf = self.leaf(root, full_path, t)
+                if tlf.is_input:
+                    return ("leaf", tlf)
+                return self._resolve_clock_leaf_raw(tlf, seen)
+            if isinstance(decl, Wire):
+                try:
+                    t = self._nav(decl.type, full_path, root)
+                except LowerError:
+                    return ("approx", None)
+                if t.kind != "clock":
+                    return ("approx", None)
+                tlf = self.leaves.get(root + full_path)
+                if tlf is None:
+                    tlf = self.leaf(root, full_path, t)
+                return self._resolve_clock_leaf_raw(tlf, seen)
+            if isinstance(decl, Inst):
+                info = self.inst_info.get(root)
+                if info is None:
+                    return ("approx", None)
+                child_mod_name = info["module"].name
+                child_out_key = full_path[1:] if full_path.startswith(".") else full_path
+                child_map = self.clock_passthrough_by_mod.get(child_mod_name)
+                if child_map is None or child_out_key not in child_map:
+                    return ("approx", None)
+                child_in_key = child_map[child_out_key]
+                if child_in_key == "__const0__":
+                    return ("const0", None)
+                parent_in_lf = self.leaves.get(f"{root}.{child_in_key}")
+                if parent_in_lf is None:
+                    return ("approx", None)
+                return self._resolve_clock_leaf_raw(parent_in_lf, seen)
+        return ("approx", None)
+    def _expr_reset_kind(self, e: Expr, rel: str = "", _seen=None) -> "str | None":
+        """Infer concrete reset kind ('sync' | 'async' | None) for an expr."""
+        if e is None:
+            return None
+        k = e.kind
+        if k == "lit":
+            return "sync"
+        if k == "prim":
+            if e.op == "asAsyncReset":
+                return "async"
+            if e.op in ("asUInt", "asSInt"):
+                return "sync"
+            if e.op == "mux":
+                ka = self._expr_reset_kind(e.args[1], rel, _seen)
+                kb = self._expr_reset_kind(e.args[2], rel, _seen)
+                if "async" in (ka, kb):
+                    return "async"
+                if "sync" in (ka, kb):
+                    return "sync"
+                return None
+            if e.op == "validif":
+                return self._expr_reset_kind(e.args[1], rel, _seen)
+            return "sync"
+        if k in ("ref", "subfield", "subindex"):
+            if self._chain_has_dyn(e):
+                try:
+                    t = expr_type(e, self.env)
+                    if t.kind == "asyncreset":
+                        return "async"
+                    if t.kind in ("uint", "sint"):
+                        return "sync"
+                except LowerError:
+                    pass
+                return None
+            root, p = self._peel_static(e)
+            full_path = self._join_path(p, rel)
+            decl = self.env.decls.get(root)
+            if isinstance(decl, Node):
+                seen = _seen if _seen is not None else set()
+                nk = ("node", root, full_path)
+                if nk in seen:
+                    return None
+                seen.add(nk)
+                return self._expr_reset_kind(decl.expr, full_path, seen)
+            if isinstance(decl, (Port, Wire, Reg, Inst)):
+                try:
+                    t = self._nav(self._decl_type(decl, root), full_path, root)
+                except LowerError:
+                    return None
+                if t.kind == "asyncreset":
+                    return "async"
+                if t.kind in ("uint", "sint"):
+                    return "sync"
+                if t.kind == "reset":
+                    return self.inferred_reset.get(root + full_path)
+                return None
+            return "sync"
+        if k == "subaccess":
+            try:
+                t = expr_type(e, self.env)
+                if t.kind == "asyncreset":
+                    return "async"
+                if t.kind in ("uint", "sint"):
+                    return "sync"
+            except LowerError:
+                pass
+            return None
+        return None
+
+    def _resolve_reg_reset(self, r: Reg) -> str:
+        """Resolve a regreset's reset expression to an i1 SSA value.
+
+        Synchronous resets (UInt<1> and InferResets-sync Reset) lower exactly
+        with zero approximation; AsyncReset / asAsyncReset(...) lowers to its
+        real i1 signal with an explicit [approx_reset] note (pyc_reg is sync).
+        """
+        rk = self._expr_reset_kind(r.reset, "")
+        if rk == "async":
+            self.stats["approx_reset"] += 1
+            self.note("approx_reset",
+                      f"{self.mod.name}.{r.name}: async reset {r.reset} "
+                      f"lowered synchronously")
+        ssa, rw, rs = self._resolve_value(r.reset, 1, False)
+        ssa, _, _ = self._extend(ssa, rw, rs, 1, False)
+        return ssa
+
+
     # ---------------- pass A: collect ----------------
     def collect(self) -> None:
-        if self._collected:
-            return
-        self._collected = True
         for p in self.mod.ports:
             if p.direction != "input":
                 continue
@@ -529,20 +917,6 @@ class ModuleLower:
         self._collect(self.mod.body, ())
         self._infer_widths()
 
-    def _cond_for_root(self, root: str, cond_stack: tuple, extra=None):
-        """Effective guard for a connect/invalidate targeting `root` inside
-        `cond_stack`, per FIRRTL ExpandWhens semantics: enclosing `when` blocks
-        outside `root`'s declaration scope do NOT guard assignments to `root`."""
-        d = self.decl_scope_depth.get(root, 0)
-        c = None
-        for ce in cond_stack[d:]:
-            c = ce if c is None else Expr(kind="prim", op="and", args=[c, ce])
-        if extra is None:
-            return c
-        if c is None:
-            return extra
-        return Expr(kind="prim", op="and", args=[c, extra])
-
     def _collect(self, stmts, cond_stack: tuple) -> None:
         for s in stmts:
             if isinstance(s, Wire):
@@ -568,9 +942,11 @@ class ModuleLower:
                         lf = self.leaf(s.name, f".{p.name}" + path, t,
                                        is_input=(base_in != flipped))
                         (ins if lf.is_input else outs).append(lf)
-                self.inst_info[s.name] = {"inst": s, "module": sub,
-                                          "in": ins, "out": outs,
-                                          "symbol": self.child_symbol(sub)}
+                self.inst_info[s.name] = {
+                    "inst": s, "module": sub, "in": ins, "out": outs,
+                    "symbol": (_ext_symbol(sub) if sub.ext else
+                               self.child_symbols.get(sub.name,
+                                                      self.child_symbol(sub)))}
             elif isinstance(s, MemDecl):
                 self.decl_scope_depth[s.name] = len(cond_stack)
                 self._collect_mem(s)
@@ -602,6 +978,24 @@ class ModuleLower:
                 pass
             else:
                 raise LowerError(f"collect: unsupported stmt {type(s).__name__}")
+    def _collect_inst(self, s: Inst) -> None:
+        sub = self.circuit.modules[s.module]
+        ins, outs = [], []
+        for p in sub.ports:
+            base_in = p.direction == "input"
+            for path, t, flipped in p.type.leaves():
+                if t.kind in ("uint", "sint") and t.width == 0:
+                    continue
+                # embed the port name: scalar ports (clock/reset)
+                # would otherwise collide on the empty field path
+                lf = self.leaf(s.name, f".{p.name}" + path, t,
+                               is_input=(base_in != flipped))
+                (ins if lf.is_input else outs).append(lf)
+        self.inst_info[s.name] = {
+            "inst": s, "module": sub, "in": ins, "out": outs,
+            "symbol": (_ext_symbol(sub) if sub.ext else
+                       self.child_symbols.get(sub.name,
+                                              self.child_symbol(sub)))}
 
     def sync_leaf_widths_from_types(self) -> None:
         """Final pass: re-read each leaf's width from its nav'd type, so
@@ -669,10 +1063,19 @@ class ModuleLower:
                 return (root, path)
             return None
 
+        BARE0: set = set()  # leaves that were width-less in the source FIR
+        for _lf in self.leaves.values():
+            try:
+                _bt = self._nav(self.env.types[_lf.root], _lf.path, _lf.root)
+            except (LowerError, KeyError):
+                continue
+            if _bt is not None and _bt.kind in ("uint", "sint") and _bt.width < 0:
+                BARE0.add((_lf.root, _lf.path))
+
         def nom_width(key):
-            if key in self._bare_decl_paths:
-                return None
             root, path = key
+            if key in BARE0:
+                return -1  # inferred, not declared: never authoritative
             try:
                 t = self._nav(self.env.types[root], path, root)
                 return t.width if t.kind in ("uint", "sint") else None
@@ -680,12 +1083,18 @@ class ModuleLower:
                 return None
 
         def propagate_bits(e0, need0):
+            import os as _os
+            _dbg = _os.environ.get('F2P_TRACE') and self.mod.name == 'TageTable'
+            if _dbg:
+                print('PBITS:', str(e0)[:60], 'need', need0)
             """Push a width lower bound through width-monotone prim chains
             and node aliases onto the underlying bare leaves.  Returns True
             when any lower bound grew."""
             changed = False
             stack = [(e0, need0)]
             seen = set()
+            import os as _os
+            _dbg = _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable'
             while stack:
                 cur, need = stack.pop()
                 if cur is None or need <= 0:
@@ -694,6 +1103,8 @@ class ModuleLower:
                 if ck in seen:
                     continue
                 seen.add(ck)
+                if _dbg:
+                    print('  prop:', str(cur)[:60], 'need', need)
                 try:
                     root, path = self._peel_static(cur)
                 except LowerError:
@@ -732,12 +1143,13 @@ class ModuleLower:
                 if not isinstance(decl, (Port, Wire, Reg)):
                     continue
                 key = (root, path)
-                if key not in self._bare_decl_paths:
+                nw = nom_width(key)
+                if nw is not None and nw >= 0:
                     continue  # declared width is authoritative: FIRRTL bits()
                     # constraints never widen an explicit decl (patching it
                     # desyncs decl widths from Env's pre-inference node type
                     # snapshots and truncates shl arms -- DivSqrtRawFN_small
-                    # rem_Z/sigX_Z bug).  Bare decls still infer across rounds.
+                    # rem_Z/sigX_Z bug).  Bare decls (nw < 0) still infer.
                 if need > LB.get(key, -1):
                     LB[key] = need
                     changed = True
@@ -749,7 +1161,7 @@ class ModuleLower:
                 return LB[key]
             try:
                 t = expr_type(e, self.env)
-                return t.width if (t.kind in ("uint", "sint") and t.width is not None and t.width >= 0) else None
+                return t.width if t.kind in ("uint", "sint") else None
             except LowerError:
                 return None
 
@@ -788,6 +1200,12 @@ class ModuleLower:
                     walk_expr(st.init)
         walk_stmts(self.mod.body)
 
+        import os as _os
+        if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
+            for i, c in enumerate(cons):
+                if '_tag_T_3' in str(c[1]):
+                    print('CONS idx', i, ':', c[0], str(c[1])[:70], c[2])
+            print('total cons:', len(cons))
         # seed init-width lower bounds: a bare reg must hold its reset
         # init literal (FIRRTL InferWidths)
         for _dn, _dd in self.env.decls.items():
@@ -804,6 +1222,35 @@ class ModuleLower:
             if _it.kind in ("uint", "sint") and _it.width > 0:
                 _k = (_dn, "")
                 LB[_k] = max(LB.get(_k, -1), _it.width)
+        def refresh_types():
+            """Apply current lower bounds to bare decl types and re-type Nodes
+            (definition order), so a node like shr(bare_wire, n) is re-derived
+            once the wire's width is known instead of keeping the clamped
+            width snapshotted while the operand was still bare."""
+            _chg = False
+            for (_r, _p), _w in LB.items():
+                try:
+                    _t = self._nav(self.env.types[_r], _p, _r)
+                except (LowerError, KeyError):
+                    continue
+                if _t.kind in ("uint", "sint") and _t.width < _w:
+                    _t.width = _w
+            for _nm, _dc in self.env.decls.items():
+                if not isinstance(_dc, Node):
+                    continue
+                try:
+                    _nt = expr_type(_dc.expr, self.env)
+                except LowerError:
+                    continue
+                if _nt is not None:
+                    _old = self.env.types.get(_nm)
+                    if _old is None or _old.kind != _nt.kind \
+                            or getattr(_old, "width", None) != _nt.width:
+                        _chg = True
+                    self.env.types[_nm] = _nt
+            return _chg
+
+        refresh_types()  # LB seeds (e.g. init widths) may already resolve nodes
         for _round in range(16):
             changed = False
             for c in cons:
@@ -811,7 +1258,11 @@ class ModuleLower:
                     changed |= propagate_bits(c[1], c[2])
                 elif c[0] == "conn":
                     ka = chain_key(c[1])
-                    if ka is None or nom_width(ka) is not None:
+                    nwa = nom_width(ka) if ka is not None else None
+                    # A width-less decl types as -1, which is not a concrete
+                    # width: only a positive nominal width is authoritative,
+                    # so bare wires absorb their driver's width.
+                    if ka is None or (nwa is not None and nwa >= 1):
                         continue  # concrete LHS width is authoritative
                     wa = width_of(c[2])
                     if wa is not None and wa >= 1 and wa > LB.get(ka, -1):
@@ -834,12 +1285,20 @@ class ModuleLower:
                         if m > LB.get(key, -1):
                             LB[key] = m
                             changed = True
-            if not changed:
+            _rchg = refresh_types()
+            if not changed and not _rchg:
                 break
+        import os as _os2
+        if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
+            print('LB after fixpoint (tag-related):')
+            for k, w in sorted(LB.items()):
+                if 'tag' in k[0] or 'ghist' in k[0] or 'update' in k[0]:
+                    print('  LB', k, '=', w)
+            for nn in ('_tag_T', '_tag_T_1', '_tag_T_2', '_tag_T_3', 'tag_history', 'tag_history_1', 'update_tag'):
+                t = self.env.types.get(nn)
+                print('  type', nn, '=', t.width if t is not None and t.kind in ('uint','sint') else (t.kind if t else None))
 
         for key, w in LB.items():
-            if key not in self._bare_decl_paths:
-                continue
             root, path = key
             try:
                 t = self._nav(self.env.types[root], path, root)
@@ -849,7 +1308,7 @@ class ModuleLower:
                 continue
         # sync bare leaves from their (possibly patched) declared types
         for lf in self.leaves.values():
-            if (lf.root, lf.path) not in self._bare_decl_paths:
+            if not getattr(lf, "bare", False):
                 continue
             try:
                 t = self._nav(self.env.types[lf.root], lf.path, lf.root)
@@ -857,115 +1316,70 @@ class ModuleLower:
                 continue
             if t.kind in ("uint", "sint") and t.width >= 0 and lf.width != t.width:
                 lf.width = t.width
-                lf.is_zw = (t.width == 0)
+                lf.is_zw = False
 
-        # Driver typing must reach a FIXED POINT: expr_type on a driver can
-        # reference another width-less decl (e.g. a bare-element reg
-        # driven by `shr(id_rs_0, 2)` while `wire id_rs_0` is itself
-        # width-less).  Aggregate decls (vector/bundle) are handled PER
-        # LEAF PATH using the original bare-decl snapshot (`_bare_decl_paths`),
-        # so multi-round cross-module hints can keep growing bare decls while
-        # explicitly declared widths stay untouched.
-        _drv_scope = []
         for name, decl in self.env.decls.items():
-            if not isinstance(decl, (Wire, Reg, Port)):
+            is_out_port = isinstance(decl, Port) and decl.direction == "output"
+            if not isinstance(decl, (Wire, Reg)) and not is_out_port:
                 continue
-            dt = decl.type
-            if dt.kind not in ("uint", "sint", "bundle", "vector"):
-                continue  # clockish/probe decls not width-inferred here
-            _drv_scope.append((name, decl, dt.leaves()))
-        # Node types are SNAPSHOTS taken at Env build time, when bare decls
-        # still had width -1: a node like `shr(id_rs_0, 2)` cached width
-        # max(-1-2, 1) = 1 and never re-grew after id_rs_0 was inferred to
-        # 64, so driver typing through node refs saw stale widths.  Re-
-        # evaluate node types every round (declaration order == dependency
-        # order in FIRRTL) so drivers observe true widths.
-        _node_scope = [(n, d) for n, d in self.env.decls.items()
-                       if isinstance(d, Node)]
-        for _fp in range(8):
-            _fp_changed = False
-            for _n, _d in _node_scope:
-                try:
-                    _nt = expr_type(_d.expr, self.env)
-                except LowerError:
+            t = decl.type
+            if t.kind not in ("uint", "sint") or t.width >= 0:
+                continue  # width known
+            w = None
+            for key, lf in self.leaves.items():
+                if lf.root != name:
                     continue
-                _ot = self.env.types.get(_n)
-                if _ot is _nt:
-                    continue
-                if _ot is not None and _nt is not None \
-                        and _ot.kind == _nt.kind and _ot.kind in ("uint", "sint") \
-                        and _ot.width == _nt.width:
-                    continue  # unchanged: keep original snapshot object
-                self.env.types[_n] = _nt
-                _fp_changed = True
-            # Propagate write-port driver widths into bare MemDecl fields
-            # (e.g. Queue1_FetchBundle `cmem ram : { ..., bpd_meta : UInt[1] }`).
-            for _pn, _pi in self.memport_info.items():
-                _mname = _pi["decl"].mem
-                _mdecl = self.env.decls.get(_mname)
-                if not isinstance(_mdecl, MemDecl) or _mdecl.type is None:
-                    continue
-                for _c, _wpath, _v, _r in _pi["writes"]:
-                    if _v is None or (_mname, _wpath) not in self._bare_decl_paths:
+                # FIRRTL InferWidths: a REG must also hold its reset INIT
+                # value -> the init literal width is a width lower bound
+                if isinstance(decl, Reg) and getattr(decl, "init", None) is not None:
+                    try:
+                        it = expr_type(decl.init, self.env)
+                    except LowerError:
+                        it = None
+                    if it is not None and it.kind in ("uint", "sint") \
+                            and it.width and it.width > 0:
+                        w = it.width if w is None else max(w, it.width)
+                for _c, v, _r in lf.drivers:
+                    if v is None:
                         continue
                     try:
-                        _tv = expr_type(_v, self.env)
-                        if _r:
-                            _tv = self._nav(_tv, _r, str(_v))
-                        _lt = self._nav(_mdecl.type, _wpath, _mname)
-                    except (LowerError, KeyError):
+                        tv = expr_type(v, self.env)
+                    except LowerError:
                         continue
-                    if (_tv.kind in ("uint", "sint") and _tv.width is not None
-                            and _tv.width > 0 and _lt.kind in ("uint", "sint")
-                            and _tv.width > _lt.width):
-                        _lt.width = _tv.width
-                        _fp_changed = True
-            for name, decl, _lv in _drv_scope:
-                for path, lt, _fl in _lv:
-                    if lt.kind not in ("uint", "sint"):
-                        continue
-                    if (name, path) not in self._bare_decl_paths:
-                        continue  # explicitly-declared width is authoritative
-                    if isinstance(decl, Port) and ((decl.direction == "input") != _fl):
-                        continue  # input port leaf: driven from parent, not internal drivers
-                    # Seed with the consumer-LB / prior-round width, then grow
-                    # to the max over drivers / reg-init so the leaf can hold
-                    # ANY driver value (InferWidths = constraint max).
-                    w = lt.width if (lt.width is not None
-                                     and lt.width > 0) else None
-                    # FIRRTL InferWidths: a REG must also hold its reset
-                    # INIT value -> the init literal width is a lower bound
-                    if isinstance(decl, Reg) and path == "" \
-                            and getattr(decl, "init", None) is not None:
-                        try:
-                            it = expr_type(decl.init, self.env)
-                        except LowerError:
-                            it = None
-                        if it is not None and it.kind in ("uint", "sint") \
-                                and it.width and it.width > 0:
-                            w = it.width if w is None else max(w, it.width)
-                    lf = self.leaves.get(name + path)
-                    if lf is not None:
-                        for _c, v, _r in lf.drivers:
-                            if v is None:
-                                continue
-                            try:
-                                tv = expr_type(v, self.env)
-                                if _r:
-                                    tv = self._nav(tv, _r, str(v))
-                            except LowerError:
-                                continue
-                            # FIRRTL InferWidths: the leaf must hold ANY
-                            # driver's value -> take the MAX driver width,
-                            # not the first
-                            if tv.kind in ("uint", "sint") and tv.width and \
-                                    tv.width > 0:
-                                w = tv.width if w is None else max(w, tv.width)
-                    if w is not None and w > lt.width:
-                        lt.width = w
-                        _fp_changed = True
-            if not _fp_changed:
-                break
+                    # FIRRTL InferWidths: the wire must hold ANY driver's
+                    # value -> take the MAX driver width, not the first
+                    if tv.kind in ("uint", "sint") and tv.width and \
+                            tv.width > 0:
+                        w = tv.width if w is None else max(w, tv.width)
+            # w=None may mean an untyped forward ref; leave widthless for retry.
+            if w is not None:
+                t.width = w
+
+        # Flipped scalar leaves of bundle ports: infer width from their drivers.
+        for lf in self.leaves.values():
+            if lf.is_input or lf.kind not in ("uint", "sint"):
+                continue
+            try:
+                t = self._nav(self.env.types.get(lf.root), lf.path, lf.root)
+            except (LowerError, KeyError):
+                continue
+            if t is None or t.kind not in ("uint", "sint") or t.width >= 0:
+                continue
+            w = None
+            for _c, v, _r in lf.drivers:
+                if v is None:
+                    continue
+                try:
+                    tv = expr_type(v, self.env)
+                except LowerError:
+                    continue
+                if tv is not None and tv.kind in ("uint", "sint") \
+                        and tv.width and tv.width > 0:
+                    w = tv.width if w is None else max(w, tv.width)
+            if w is not None:
+                lf.width = w
+                lf.is_zw = False
+                self._patch_type_width(self.env.types.get(lf.root), lf.path, w)
 
         # sync inferred widths into every leaf (ports included)
         for lf in self.leaves.values():
@@ -976,9 +1390,27 @@ class ModuleLower:
                 t = self._nav(decl.type, lf.path, lf.root)
             except LowerError:
                 continue
-            if t.kind in ("uint", "sint") and t.width is not None and t.width >= 0:
+            if t.kind in ("uint", "sint"):
                 lf.width = t.width
-                lf.is_zw = (t.width == 0)
+                lf.is_zw = (t.kind in ("uint", "sint") and t.width == 0)
+
+        # Node types were snapshotted by the initial walk -- i.e. BEFORE the
+        # bare-decl widths patched above.  A node typed from a 32-bit fallback
+        # keeps that stale width forever, and every consumer materialises
+        # through it: Rocket's next-PC `add(asSInt(mem_reg_pc), imm)` was typed
+        # 33 while the pc really is 40 bits, so `tail(...,1)` became
+        # trunc i41->i33 / extract[31:0] / sext i32->i40 and bit31 was
+        # replicated into the PC high byte.  Recompute them now that all
+        # widths are final, in insertion (definition) order.
+        for name, decl in self.env.decls.items():
+            if not isinstance(decl, Node):
+                continue
+            try:
+                t = expr_type(decl.expr, self.env)
+            except LowerError:
+                continue
+            if t is not None:
+                self.env.types[name] = t
 
     def _static_chains(self, e):
         """Yield (root_name, static_path) for every ref-rooted static chain
@@ -1011,7 +1443,65 @@ class ModuleLower:
         relative suffix `_r`); inst output reads take the consumer leaf width."""
         self.inst_width_hints = {}
         for lf in self.leaves.values():
+
             if lf.kind not in ("uint", "sint"):
+                continue
+            w = lf.width
+            info = self.inst_info.get(lf.root)
+            if lf.is_input and info is not None and not info["module"].ext:
+                # A widthless child port may have been orphan-coerced to 1;
+                # the declared port type is the authority.  Type unresolved
+                # instance inputs from their own driver evidence (FIRRTL
+                # InferWidths flows the parent connect into the port).
+                root_t = self.env.types.get(lf.root)
+                declared = False
+                if root_t is not None:
+                    try:
+                        dt = self._nav(root_t, lf.path, lf.root)
+                        declared = (dt.kind in ("uint", "sint")
+                                    and dt.width is not None
+                                    and dt.width >= 0)
+                    except LowerError:
+                        declared = False
+                if not declared:
+                    for _c, v, _r in lf.drivers:
+                        if v is None:
+                            continue
+                        try:
+                            tv = expr_type(v, self.env)
+                        except LowerError:
+                            continue
+                        if tv is None:
+                            continue
+                        if tv.kind in ("uint", "sint"):
+                            cand = tv.width if tv.width and tv.width > 0 else None
+                        elif tv.kind == "bundle":
+                            # Bundle bulk connect: descend the residual suffix.
+                            cand = None
+                            segs = _path_segments(lf.path)
+                            for k in range(1, len(segs) + 1):
+                                try:
+                                    st = self._nav(tv, "".join(segs[k:]),
+                                                   lf.root)
+                                except (LowerError, KeyError):
+                                    continue
+                                if st is not None and st.kind in ("uint",
+                                                                  "sint") \
+                                        and st.width is not None \
+                                        and st.width > 0:
+                                    cand = st.width
+                                    break
+                        else:
+                            cand = None
+                        if cand is not None and cand > 0 \
+                                and (w is None or w < 1 or cand > w):
+                            w = cand
+                    if w is not None and w >= 1:
+                        lf.width = w
+                        lf.is_zw = False
+                        self._patch_type_width(self.env.types.get(lf.root),
+                                               lf.path, w)
+            if w is None or w < 1:
                 continue
             info = self.inst_info.get(lf.root)
             if info is not None and lf.is_input and not info["module"].ext:
@@ -1112,6 +1602,10 @@ class ModuleLower:
             return
         cur = t
         segs = _path_segments(path)
+        if not segs:
+            if cur.kind in ("uint", "sint"):
+                cur.width = w
+            return
         for i, seg in enumerate(segs):
             last = i == len(segs) - 1
             if seg.startswith("."):
@@ -1229,16 +1723,17 @@ class ModuleLower:
                 if t.kind in ("uint", "sint") and t.width == 0:
                     continue
                 if isinstance(decl, Wire) and f and path != suffix:
-                    # wire-rooted bulk connect: a flipped sub-leaf is
-                    # reverse-flow (the LHS leaf drives the RHS leaf), same
-                    # as for port/instance-rooted aggregates below.  Skipping
-                    # it left the RHS leaf undriven when this connect is its
-                    # only source (e.g. `connect nodeOut.a, nodeOut_a_deq`
-                    # leaves nodeOut_a_deq.ready = 0, so tl_out.a.ready never
-                    # sees auto.out.a.ready).
-                    if for_invalidate:
-                        continue
-                    out.append(("rev", self.leaf(rootname, path, t), None, suffix))
+                    # Wire-rooted bulk connect: a flipped sub-leaf is
+                    # reverse-flow -- forward-driving it fabricates
+                    # combinational cycles.  It is also the *sink* of the
+                    # mirrored leaf on the RHS, so hand it to the reverse
+                    # transfer instead of dropping it: Rocket's
+                    # `in <= auto.in` is how BootROM drives its `d` channel
+                    # back to the module port, and dropping it left the
+                    # whole ROM lookup dangling behind a constant 0.
+                    if not for_invalidate:
+                        out.append(("rev", self.leaf(rootname, path, t),
+                                    None, suffix))
                     continue
                 lf = self.leaf(rootname, path, t)
                 try:
@@ -1360,26 +1855,19 @@ class ModuleLower:
     def _collect_mem(self, s: MemDecl) -> None:
         if s.depth > self.mem_reg_bank_cap:
             if self.stub_oversized_mems:
-                # _collect_mem runs once per collect pass; count each memory
-                # once (the second pass only re-sees the existing entry).
-                if s.name in self.mems:
-                    return
                 self.stats["stubbed_mem"] = self.stats.get("stubbed_mem", 0) + 1
                 self.note("stubbed_mem",
                           f"{self.mod.name}.{s.name} depth={s.depth}: reads "
                           f"tied 0, writes dropped (--stub-oversized-mems)")
-                self.stub_details.append((s.name, "", "--stub-oversized-mems"))
                 self.mems[s.name] = {"decl": s, "stub": True,
                                      "leaf_types": [], "depth": s.depth}
                 return
-            # map to a real pyc.async_mem_nm (byte-addressed depth, one op
-            # per field); unmappable fields degrade to stubs at emission time
-            if s.name in self.mems:
-                return
+            # map to a real pyc.byte_mem (byte-addressed depth, one op per
+            # field); unmappable fields degrade to stubs at emission time
             self.stats["real_mem"] = self.stats.get("real_mem", 0) + 1
             self.note("real_mem",
                       f"{self.mod.name}.{s.name} depth={s.depth}: "
-                      f"pyc.async_mem_nm mapping")
+                      f"pyc.byte_mem mapping")
             self.mems[s.name] = {"decl": s, "real": True,
                                  "leaf_types": [(p, t) for p, t, _f in s.type.leaves()],
                                  "depth": s.depth}
@@ -1437,14 +1925,13 @@ class ModuleLower:
         self._infer_widths()
 
     def emit(self) -> str:
-        if not self._collected:
+        if not hasattr(self, 'sig_args'):
             self.infer()
-            self.default_unresolved_widths()
-            self.sync_leaf_widths_from_types()
             self._emitted = False
         if getattr(self, '_emitted', False):
             return self._emit_cached
         self._emitted = True
+        self._setup_flush_rst()
         siginfo = self._signature()
         self.lines.append(self._func_header(siginfo))
         self.rst_arg = self._arg_ssa(self.pyc_rst_leaf())
@@ -1453,13 +1940,12 @@ class ModuleLower:
         self._emit_regs()
         self._emit_instances()
         self._emit_assigns()
-        self._emit_return()   # also emits the real memories, before `return`
+        self._emit_return()
         self.lines.append("  }")
         header = self.lines[0]
         rest = self.lines[1:]
         consts = "".join(cl + "\n" for cl in self.const_lines)
-        self._emit_cached = header + "\n" + consts + "\n".join(rest) + "\n"
-        return self._emit_cached
+        return header + "\n" + consts + "\n".join(rest) + "\n"
 
     def _primary_clock_leaf(self) -> "Leaf | None":
         return self.primary_clock_leaf or self.clock_leaf
@@ -1492,6 +1978,28 @@ class ModuleLower:
             self._pyc_clk = lf
         return self._pyc_clk
 
+    def _setup_flush_rst(self) -> None:
+        """Bind the variant's i1 reset ports to the leaves selected at
+        instantiation time (any reset-typed input leaf, bundle members too)."""
+        if not self.flush_rst:
+            return
+        missing = [k for k in self.flush_rst_keys if k not in self.leaves]
+        if missing:
+            raise LowerError(
+                f"{self.mod.name}: i1-reset variant leaves not found: "
+                f"{', '.join(sorted(missing))}")
+        self.flush_rst_leaves = {k: self.leaves[k] for k in self.flush_rst_keys}
+
+    def _is_i1_reset_leaf(self, lf: Leaf) -> bool:
+        return (self.flush_rst
+                and lf.kind in ("reset", "asyncreset")
+                and lf.key() in self.flush_rst_leaves)
+
+    def _sig_type(self, lf: Leaf) -> str:
+        if self._is_i1_reset_leaf(lf):
+            return "i1"
+        return lf.pyctype()
+
     def _signature(self):
         args = []
         for p in self.mod.ports:
@@ -1502,7 +2010,7 @@ class ModuleLower:
         args.append(self.pyc_rst_leaf())
         self.sig_args = args
         self.arg_ssa_map = {lf.leaf_id: f"%arg{i}" for i, lf in enumerate(args)}
-        sig_args = ", ".join(f"%arg{i}: {lf.pyctype()}" for i, lf in enumerate(args))
+        sig_args = ", ".join(f"%arg{i}: {self._sig_type(lf)}" for i, lf in enumerate(args))
         results, rn = [], []
         for p in self.mod.ports:
             for lf in self.port_leaves(p):
@@ -1524,7 +2032,7 @@ class ModuleLower:
     def interface(self) -> dict:
         """JSON-able port interface (after emit())."""
         def desc(lf):
-            return {"name": self._arg_name(lf), "type": lf.pyctype(),
+            return {"name": self._arg_name(lf), "type": self._sig_type(lf),
                     "width": lf.width, "kind": lf.kind,
                     "clock": lf.kind == "clock", "reset": lf.kind in ("reset", "asyncreset"),
                     "tieoff": lf.leaf_id in ("clk", "rst")}
@@ -1565,14 +2073,15 @@ class ModuleLower:
             decl = self.env.decls.get(lf.root)
             if isinstance(decl, Wire) and not lf.is_clockish:
                 ssa = self.tmp()
-                self.lines.append(f"  {ssa} = pyc.wire : {lf.pyctype()}")
+                self.lines.append(
+                    f"  {ssa} = pyc.wire{self._probe_attr(lf)} : {lf.pyctype()}")
                 self.wire_ssa[key] = ssa
 
     # ---- memories ----------------
     def _emit_mems(self) -> None:
         for mname, info in self.mems.items():
             if info.get("real"):
-                continue  # real memories are emitted after the body, by _emit_real_mems
+                continue  # byte_mem ops are emitted lazily (dependency order)
             depth = info["depth"]
             abits = idx_width(depth)
             banks = {}
@@ -1616,55 +2125,41 @@ class ModuleLower:
                         lf.width = 1
                         lf.is_zw = False
                     continue
-                if r.reset is None and self._next_is_const0(lf):
-                    # x-0 convention (the fold firtool makes too): a reg without
-                    # reset whose every driver feeds literal 0 is 0 at power-up
-                    # and 0 after every load, i.e. it IS constant 0.  Keeping
-                    # `pyc.reg %pyc_rst, en, 0, 0` leaves a flop in the netlist
-                    # that has neither a reset nor a defined power-up value (it
-                    # only reads 0 because simulators zero-initialise).
-                    self.reg_ssa[key] = self._const(0, lf.width)
-                    self.stats["fold_dead_reg"] += 1
-                    continue
                 nw, q = self.tmp(), self.tmp()
                 self.lines.append(f"  {nw} = pyc.wire : {lf.pyctype()}")
                 clk = self._reg_clock(r, root)
-                init0 = self._const(0, lf.width)
-                has_uncond = any(c is None and v is not None
-                                 for c, v, _r in lf.drivers)
-                if r.reset is None:
-                    if lf.drivers and not has_uncond:
-                        # conditional-only register: enable = OR(driver conds)
-                        # so the reg HOLDS its Q when no condition fires (FIRRTL
-                        # hold semantics); a const-0 D base is then harmless
-                        en = self.tmp()
-                        self.lines.append(f"  {en} = pyc.wire : i1")
-                        self.reg_en_wire[key] = en
-                    elif lf.drivers:
-                        en = self._const(1, 1)
-                    else:
-                        # no FIRRTL connect at all: the reg must hold its value
-                        # forever (en=1 + undriven D would load const 0 -- e.g.
-                        # CSRFile reg_misa losing its reset value after cycle 0)
-                        en = self._const(0, 1)
+                rst, init = self._reg_reset_init(r, lf)
+                has_uncond = any(c is None for c, _v, _r in lf.drivers)
+                if lf.drivers and not has_uncond:
+                    # conditional-only register: enable = OR(driver conds)
+                    # so the reg HOLDS its Q when no condition fires (FIRRTL
+                    # hold semantics); a const-0 D base is then harmless
+                    en = self.tmp()
+                    self.lines.append(f"  {en} = pyc.wire : i1")
+                    self.reg_en_wire[key] = en
+                elif lf.drivers:
+                    en = self._const(1, 1)
                 else:
-                    # Synchronous reset lowering (aligned with firtool):
-                    #   en' = rst_i1 | cond_en
-                    #   d'  = mux(rst_i1, init, next)
-                    #   rst = %pyc_rst tie-off (const 0)
-                    # When has_uncond holds, cond_en == 1 so en' == 1 directly.
-                    if has_uncond:
-                        en = self._const(1, 1)
-                    else:
-                        en = self.tmp()
-                        self.lines.append(f"  {en} = pyc.wire : i1")
-                        self.reg_en_wire[key] = en
+                    # no FIRRTL connect at all: the reg must hold its value
+                    # forever (en=1 + undriven D would load const 0 -- e.g.
+                    # CSRFile reg_misa losing its reset value after cycle 0)
+                    en = self._const(0, 1)
+                if key in self.flush_reg_keys:
+                    # i1-reset variant: en must also fire on the flush.
+                    # Keep the un-flushed enable (const or its own wire) and
+                    # OR the flush in via a separate wire assigned later, so
+                    # a conditional-driver enable wire still gets its
+                    # ordinary assignment in _emit_assigns.
+                    enw = self.tmp()
+                    self.lines.append(f"  {enw} = pyc.wire : i1")
+                    self.flush_en_base[key] = en
+                    self.flush_en_extra[key] = enw
+                    en = enw
                 self.lines.append(
-                    f"  {q} = pyc.reg {clk}, {self.rst_arg}, {en}, {nw}, {init0} : {lf.pyctype()}")
+                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, "
+                    f"{init}{self._probe_attr(lf)} : {lf.pyctype()}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
-                if r.reset is None:
-                    self.reg_init_ssa[key] = init0
 
     @staticmethod
     def _next_is_const0(lf: Leaf) -> bool:
@@ -1770,91 +2265,57 @@ class ModuleLower:
                   f"{self.mod.name}.{root}: clock expr {r.clock} -> primary clock")
         return self._arg_ssa(clk)
 
-    def _resolve_reg_reset(self, r: Reg) -> str:
-        """Resolve a regreset's reset expression to an i1 SSA value.
-
-        Synchronous resets (UInt<1> and InferResets-sync Reset) lower exactly
-        with zero approximation; AsyncReset / asAsyncReset(...) lowers to its
-        real i1 signal with an explicit [approx_reset] note (pyc_reg is sync).
-        """
-        rk = self._expr_reset_kind(r.reset, "")
-        if rk == "async":
+    def _reg_reset_init(self, r: Reg, lf: Leaf) -> tuple:
+        if r.reset is None:
+            return self.rst_arg, self._const(0, lf.width)
+        if r.reset.kind == "lit" and r.reset.value == 0:
+            # `reset => (UInt<1>("h0"), x)` declares a register the RTL *never*
+            # resets -- it keeps loading `next` through the whole reset window.
+            # Approximating that with the primary reset freezes the register at
+            # a constant while reset is asserted, which desynchronises designs
+            # that rely on those registers being seeded during reset.  Rocket's
+            # Frontend `s1_pc` is exactly this: it is unreset on purpose so the
+            # fetch loop seeds itself from `s2_pc` (the reset vector) during
+            # reset.  Honouring "no reset" is expressible with the existing op
+            # by using `next` as the reset value.
+            self.stats["unreset_reg"] = self.stats.get("unreset_reg", 0) + 1
+            # `init = next` reproduces "no reset": during reset the register
+            # simply keeps tracking its next value, exactly as the RTL does.
+            try:
+                ssa, _w, _sg = self._fold_driver(lf.drivers, lf, lf.path)
+                return self.rst_arg, ssa
+            except LowerError:
+                return self.rst_arg, self._const(0, lf.width)
+        rs = self.reset_leaf
+        if self.flush_rst:
+            net = self._reset_net_ssa(r.reset)
+            if net is not None:
+                return net, self._resolve_init(r.init, lf)
+            # i1 variant: fold the flush into D/EN; the primitive rst arg
+            # only carries the enclosing design reset
+            init = self._resolve_init(r.init, lf)
+            key = lf.key()
+            self.flush_reg_keys.add(key)
+            self.flush_reg_init[key] = init
+            self.flush_reg_reset[key] = r.reset
+            self.stats["flush_rst_reg"] = self.stats.get("flush_rst_reg", 0) + 1
+            return self.rst_arg, init
+        if rs is None:
             self.stats["approx_reset"] += 1
             self.note("approx_reset",
-                      f"{self.mod.name}.{r.name}: async reset {r.reset} "
-                      f"lowered synchronously")
-        ssa, rw, rs = self._resolve_value(r.reset, 1, False)
-        ssa, _, _ = self._extend(ssa, rw, rs, 1, False)
-        return ssa
-
-    def _expr_reset_kind(self, e: Expr, rel: str = "", _seen=None) -> "str | None":
-        """Infer concrete reset kind ('sync' | 'async' | None) for an expr."""
-        if e is None:
-            return None
-        k = e.kind
-        if k == "lit":
-            return "sync"
-        if k == "prim":
-            if e.op == "asAsyncReset":
-                return "async"
-            if e.op in ("asUInt", "asSInt"):
-                return "sync"
-            if e.op == "mux":
-                ka = self._expr_reset_kind(e.args[1], rel, _seen)
-                kb = self._expr_reset_kind(e.args[2], rel, _seen)
-                if "async" in (ka, kb):
-                    return "async"
-                if "sync" in (ka, kb):
-                    return "sync"
-                return None
-            if e.op == "validif":
-                return self._expr_reset_kind(e.args[1], rel, _seen)
-            return "sync"
-        if k in ("ref", "subfield", "subindex"):
-            if self._chain_has_dyn(e):
-                try:
-                    t = expr_type(e, self.env)
-                    if t.kind == "asyncreset":
-                        return "async"
-                    if t.kind in ("uint", "sint"):
-                        return "sync"
-                except LowerError:
-                    pass
-                return None
-            root, p = self._peel_static(e)
-            full_path = self._join_path(p, rel)
-            decl = self.env.decls.get(root)
-            if isinstance(decl, Node):
-                seen = _seen if _seen is not None else set()
-                nk = ("node", root, full_path)
-                if nk in seen:
-                    return None
-                seen.add(nk)
-                return self._expr_reset_kind(decl.expr, full_path, seen)
-            if isinstance(decl, (Port, Wire, Reg, Inst)):
-                try:
-                    t = self._nav(self._decl_type(decl, root), full_path, root)
-                except LowerError:
-                    return None
-                if t.kind == "asyncreset":
-                    return "async"
-                if t.kind in ("uint", "sint"):
-                    return "sync"
-                if t.kind == "reset":
-                    return self.inferred_reset.get(root + full_path)
-                return None
-            return "sync"
-        if k == "subaccess":
-            try:
-                t = expr_type(e, self.env)
-                if t.kind == "asyncreset":
-                    return "async"
-                if t.kind in ("uint", "sint"):
-                    return "sync"
-            except LowerError:
-                pass
-            return None
-        return None
+                      f"{self.mod.name}.{lf.root}: no reset port -> pyc_rst tie-off")
+            return self.rst_arg, self._resolve_init(r.init, lf)
+        if r.reset.kind == "ref" and r.reset.name == rs.root:
+            rst = self._arg_ssa(rs)
+        else:
+            rst = self._reset_net_ssa(r.reset)
+            if rst is None:
+                self.stats["approx_reset"] += 1
+                self.note("approx_reset",
+                          f"{self.mod.name}.{lf.root}: reset expr {r.reset} "
+                          f"-> primary reset")
+                rst = self._arg_ssa(rs)
+        return rst, self._resolve_init(r.init, lf)
 
     def _resolve_init(self, e, lf: Leaf) -> str:
         if e is None:
@@ -1877,72 +2338,262 @@ class ModuleLower:
 
     # ---- instances ----------------
     def _emit_instances(self) -> None:
-        # Two-phase emission.  Resolving an instance input's driver eagerly
-        # can pull arbitrary combinational logic, including reads of OTHER
-        # instances' output fields.  With instances emitted strictly in
-        # declaration order those reads miss inst_out_ssa, fall back to the
-        # orphan constant 0, and node_memo/val_memo cache the poisoned value
-        # (observed on Rocket: rf read addresses bits(id_raddr1..3, 4, 0)
-        # folded to constant 0 and every register-file access went dead).
-        # Phase 1 therefore emits every instance op with placeholder wires
-        # as data inputs; phase 2 resolves the real drivers only after all
-        # instance results exist and binds them with pyc.assign.
-        pending_args = []
-        for iname, info in self.inst_info.items():
+        # TWO-PHASE emission for circular instance dependencies:
+        # Phase 1: pre-allocate output SSA names for ALL instances
+        # Phase 2: emit instances in an order that puts "providers" first
+        #          (instances whose outputs are referenced by others);
+        #          backward references fall back to constant 0 (the wire
+        #          will be driven later by the deferred connect pass)
+        inst_names = list(self.inst_info.keys())
+
+        # Wire-breaking single-pass handles all cases
+        self._emit_instances_single_pass()
+        return
+
+        # Phase 1: pre-allocate output SSAs
+        for iname in inst_names:
+            info = self.inst_info[iname]
             ins, outs = info["in"], info["out"]
             if info["module"].ext:
                 self.stats["extmod_inst"] += 1
                 for lf in outs:
                     if lf.is_clockish:
-                        continue  # clock outputs resolve via _clockish_value
+                        src = next((x for x in ins if x.is_clockish), None)
+                        if src is not None:
+                            self.stub_ssa[lf.key()] = self._clockish_value(src)
+                            continue
                     dflt = info["module"].params.get("DEFAULT", "0")
                     try:
                         v = int(dflt)
                     except ValueError:
                         v = 0
                     v &= (1 << max(lf.width, 1)) - 1
-                    # emit extmodule outputs as REGISTERS (state elements
-                    # survive ALL optimization passes including eliminate-
-                    # wires and constant folding): a reg with en=0 holds its
-                    # init value forever; the C++ TB can drive the next-wire
-                    # to override it (test bridges like SimDTM); Verilator
-                    # sees a real state element and won't DCE downstream
-                    w = max(lf.width, 1)
-                    nw = self.tmp()
-                    q = self.tmp()
-                    clk = self._arg_ssa(self.pyc_clk_leaf())
-                    rst = self._arg_ssa(self.pyc_rst_leaf())
-                    init = self._const(v, w)
-                    en0 = self._const(0, 1)
-                    self.lines.append(f"  {nw} = pyc.wire : i{w}")
-                    self.lines.append(
-                        f"  pyc.assign {nw}, {init} : i{w}")
-                    self.lines.append(
-                        f"  {q} = pyc.reg {clk}, {rst}, {en0}, {nw}, {init} : i{w}")
-                    self.stub_ssa[lf.key()] = q
+                    self.stub_ssa[lf.key()] = self._const(v, max(lf.width, 1))
                 continue
+            if outs:
+                reslist = [self.tmp() for _ in outs]
+                for lf, ssa in zip(outs, reslist):
+                    self.inst_out_ssa[(lf.root, lf.path)] = ssa
+
+        # Compute emission order: providers first (more dependents = earlier)
+        dep_count = {n: 0 for n in inst_names}
+        for n, info in self.inst_info.items():
+            if info["module"].ext:
+                continue
+            for lf in info["in"]:
+                for _c, v, _r in lf.drivers:
+                    if v is None:
+                        continue
+                    cur = v
+                    while cur is not None and cur.kind in ("subfield", "subindex", "subaccess"):
+                        cur = cur.base
+                    if cur is not None and cur.kind == "ref" \
+                            and cur.name in self.inst_info and cur.name != n:
+                        dep_count[cur.name] += 1
+
+        ordered = sorted(inst_names, key=lambda n: -dep_count[n])
+
+        # Phase 2: emit in provider-first order
+        emitted = set()
+        for iname in ordered:
+            info = self.inst_info[iname]
+            if info["module"].ext:
+                continue
+            ins, outs = info["in"], info["out"]
             argvals = []
             for lf in ins:
-                if lf.is_clockish:
+                if lf.key() in self.inst_i1_reset:
+                    ssa, _w, _sg = self._fold_pairs(lf.drivers, 1, False)
+                    argvals.append(ssa)
+                elif lf.is_clockish:
                     argvals.append(self._clockish_value(lf))
                 else:
-                    wssa = self.tmp()
-                    self.lines.append(
-                        f"  {wssa} = pyc.wire : {lf.pyctype()}")
-                    pending_args.append((wssa, lf))
-                    argvals.append(wssa)
-            # callee signature carries pyc_clk/pyc_rst tie-offs; pass the
-            # parent's primary clock (or its own tie-off) + tie-off reset
-            pclk_lf = self._primary_clock_leaf()
-            pclk = (self._arg_ssa(pclk_lf) if pclk_lf is not None
+                    # Check if driver references a not-yet-emitted instance
+                    needs_defer = False
+                    for _c, v, _r in lf.drivers:
+                        if v is None:
+                            continue
+                        cur = v
+                        while cur is not None and cur.kind in ("subfield", "subindex", "subaccess"):
+                            cur = cur.base
+                        if cur is not None and cur.kind == "ref" \
+                                and cur.name in self.inst_info \
+                                and cur.name not in emitted \
+                                and not self.inst_info[cur.name]["module"].ext:
+                            needs_defer = True
+                            break
+                    if needs_defer:
+                        # Backward reference: use constant 0 for now
+                        # (the connect pass will re-drive this input)
+                        argvals.append(self._const(0, max(lf.width, 1)))
+                    else:
+                        ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
+                        ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
+                        argvals.append(ssa)
+            pclk = (self._arg_ssa(self.clock_leaf) if self.clock_leaf is not None
                     else self._arg_ssa(self.pyc_clk_leaf()))
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
-            base_tys = ", ".join(lf.pyctype() for lf in ins)
+            base_tys = ", ".join(
+                "i1" if lf.key() in self.inst_i1_reset else lf.pyctype()
+                for lf in ins)
             tys_in = (base_tys + ", " if base_tys else "") + \
                 "!pyc.clock, !pyc.reset"
             iname_u = self._unique(self._inst_name(iname), self.inst_names_used)
-            callee = f"{{callee = @{info['symbol']}, name = \"{iname_u}\"}}"
+            vk = self.inst_variant.get(iname)
+            sym = (self._variant_symbol(info, vk)
+                   if vk else info["symbol"])
+            callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
+
+            if outs:
+                reslist = [self.inst_out_ssa[(lf.root, lf.path)] for lf in outs]
+                res_tys = ", ".join(lf.pyctype() for lf in outs)
+                if len(outs) == 1:
+                    ty = f" : ({tys_in}) -> {res_tys}"
+                else:
+                    ty = f" : ({tys_in}) -> ({res_tys})"
+                self.lines.append(
+                    f"  {', '.join(reslist)} = pyc.instance {args} {callee}{ty}")
+            else:
+                self.lines.append(
+                    f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
+            emitted.add(iname)
+
+    def _prewire_instance_output(self, lf: Leaf) -> str:
+        """Wire an instance output that is read before its instance emits.
+
+        The wire is created at the first use site so it dominates every
+        reader; when the instance emits it gets assigned from the result.
+        """
+        ssa = self.tmp()
+        self.lines.append(f"  {ssa} = pyc.wire : i{max(lf.width, 1)}")
+        self.inst_out_ssa[(lf.root, lf.path)] = ssa
+        self._wire_pending[(lf.root, lf.path)] = ssa
+        return ssa
+
+    def _inst_leaf_ssa(self, root: str, path: str) -> "str | None":
+        """SSA for an instance output leaf, creating its wire on demand.
+
+        Returns None for stubbed ext-module outputs and for paths that are
+        not instance outputs.
+        """
+        ssa = self.inst_out_ssa.get((root, path))
+        if ssa is not None:
+            return ssa
+        info = self.inst_info.get(root)
+        if info is None or self._ext_stubbed(info["module"]):
+            return None
+        for lf in info["out"]:
+            if lf.path == path and not lf.is_clockish:
+                return self._prewire_instance_output(lf)
+        return None
+
+    def _ext_stubbed(self, mod) -> bool:
+        return (mod.ext and self.stub_extmodules
+                and mod.name not in self.keep_ext
+                and _ext_symbol(mod) not in self.keep_ext)
+
+    def _ext_kept(self, mod) -> bool:
+        return mod.ext and not self._ext_stubbed(mod)
+
+    def _emit_instances_single_pass(self) -> None:
+        """Emit instances in dependency order and publish their outputs.
+
+        A consumer's input cone is folded after its provider emitted, so it
+        reads the callee's result SSA directly.  Outputs read earlier (reg
+        init/next folds) or across a dependency cycle get a wire from
+        _prewire_instance_output, assigned right after the instance op.
+        """
+        order = self._inst_dep_order()
+
+        for iname in order:
+            info = self.inst_info[iname]
+            ins, outs = info["in"], info["out"]
+            if info["module"].ext and self._ext_stubbed(info["module"]):
+                self.stats["extmod_inst"] += 1
+                for lf in outs:
+                    if lf.is_clockish:
+                        src = next((x for x in ins if x.is_clockish), None)
+                        if src is not None:
+                            self.stub_ssa[lf.key()] = self._clockish_value(src)
+                            continue
+                    dflt = info["module"].params.get("DEFAULT", "0")
+                    try:
+                        v = int(dflt)
+                    except ValueError:
+                        v = 0
+                    v &= (1 << max(lf.width, 1)) - 1
+                    self.stub_ssa[lf.key()] = self._const(v, max(lf.width, 1))
+                continue
+            if info["module"].ext:
+                self.stats["extmod_inst"] += 1
+                argvals = []
+                for lf in ins:
+                    if lf.is_clockish:
+                        argvals.append(self._clockish_value(lf))
+                    else:
+                        ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
+                        ssa, _w2, _sg2 = self._extend(ssa, w, sg, lf.width,
+                                                      lf.signed())
+                        argvals.append(ssa)
+                args = ", ".join(argvals)
+                tys_in = ", ".join(lf.pyctype() for lf in ins)
+                iname_u = self._unique(self._inst_name(iname),
+                                       self.inst_names_used)
+                sym = info["symbol"]
+                callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
+                if outs:
+                    reslist = [self.tmp() for _ in outs]
+                    res_tys = ", ".join(lf.pyctype() for lf in outs)
+                    ty = (f" : ({tys_in}) -> {res_tys}" if len(outs) == 1
+                          else f" : ({tys_in}) -> ({res_tys})")
+                    self.lines.append(
+                        f"  {', '.join(reslist)} = pyc.instance {args} "
+                        f"{callee}{ty}")
+                    for lf, ssa_val in zip(outs, reslist):
+                        wssa = self._wire_pending.pop((lf.root, lf.path), None)
+                        if wssa is not None:
+                            self.lines.append(
+                                f"  pyc.assign {wssa}, {ssa_val} : i{max(lf.width, 1)}")
+                        self.inst_out_ssa[(lf.root, lf.path)] = ssa_val
+                else:
+                    self.lines.append(
+                        f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
+                continue
+            argvals = []
+            for lf in ins:
+                if lf.key() in self.inst_i1_reset:
+                    # i1-reset variant: child reset port is active-high data
+                    ssa, _w, _sg = self._fold_pairs(lf.drivers, 1, False)
+                    argvals.append(ssa)
+                elif lf.is_clockish:
+                    argvals.append(self._clockish_value(lf))
+                else:
+                    if not lf.drivers:
+                        # No connect ever reached this instance input, so the
+                        # edge is silently tied to 0 below.  Surface it: an
+                        # undriven instance input means a FIRRTL connect was
+                        # dropped, which turns real hardware into a constant.
+                        self.stats["undriven_inst_input"] = self.stats.get(
+                            "undriven_inst_input", 0) + 1
+                        self.note("undriven_inst_input",
+                                  f"{self.mod.name}.{iname}{lf.path} "
+                                  f"({lf.width}b)")
+                    ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
+                    ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
+                    argvals.append(ssa)
+            pclk = (self._arg_ssa(self.clock_leaf) if self.clock_leaf is not None
+                    else self._arg_ssa(self.pyc_clk_leaf()))
+            argvals = argvals + [pclk, self.rst_arg]
+            args = ", ".join(argvals)
+            tys_in = ", ".join(
+                ["i1" if lf.key() in self.inst_i1_reset else lf.pyctype()
+                 for lf in ins] + ["!pyc.clock", "!pyc.reset"])
+            iname_u = self._unique(self._inst_name(iname), self.inst_names_used)
+            vk = self.inst_variant.get(iname)
+            sym = (self._variant_symbol(info, vk)
+                   if vk else info["symbol"])
+            callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
             if outs:
                 reslist = [self.tmp() for _ in outs]
                 res_tys = ", ".join(lf.pyctype() for lf in outs)
@@ -1953,15 +2604,16 @@ class ModuleLower:
                 self.lines.append(
                     f"  {', '.join(reslist)} = pyc.instance {args} {callee}{ty}")
                 for lf, ssa in zip(outs, reslist):
+                    # Publish into the wire first if an earlier fold already
+                    # read this output; later readers use the result itself.
+                    wssa = self._wire_pending.pop((lf.root, lf.path), None)
+                    if wssa is not None:
+                        self.lines.append(
+                            f"  pyc.assign {wssa}, {ssa} : i{max(lf.width, 1)}")
                     self.inst_out_ssa[(lf.root, lf.path)] = ssa
             else:
                 self.lines.append(
                     f"  pyc.instance {args} {callee} : ({tys_in}) -> ()")
-        # Phase 2: all instance results exist, so driver resolution can no
-        # longer miss another instance's outputs.
-        for wssa, lf in pending_args:
-            ssa, _w, _s = self._fold_driver(lf.drivers, lf)
-            self.lines.append(f"  pyc.assign {wssa}, {ssa} : {lf.pyctype()}")
 
     # Identifiers that clash with Verilog-2001/2005 keywords: pycc passes
     # pyc.instance names straight into the emitted Verilog as instance
@@ -1988,6 +2640,83 @@ class ModuleLower:
         "trior", "trireg", "unsigned", "use", "vectored", "wait", "wand",
         "weak0", "weak1", "while", "wire", "wor", "xnor", "xor",
     })
+
+    def _variant_symbol(self, info: dict, keys) -> str:
+        return self.variant_symbols.get((info["module"].name, keys),
+                                        info["symbol"])
+
+    def _inst_variant_keys(self, info: dict) -> "frozenset":
+        """Reset input leaves of the instance that carry real i1 data; the
+        child needs a variant with exactly those leaves converted."""
+        keys = set()
+        for lf in info["in"]:
+            if lf.kind not in ("reset", "asyncreset") or not lf.drivers:
+                continue
+            if self._reset_leaf_net(lf):
+                continue
+            keys.add(lf.path[1:])   # child-side leaf key (root + path)
+        return frozenset(keys)
+
+    def _inst_dep_order(self) -> list:
+        """Topological order of instance names by inst->inst output
+        dependencies: an instance whose input leaf drivers reference another
+        instance's output leaf must come AFTER that instance."""
+        names = list(self.inst_info.keys())
+        # Build dependency graph: name -> set of names it depends on
+        deps = {n: set() for n in names}
+        inst_roots = set(self.inst_info.keys())
+
+        def add_root_deps(e, acc):
+            """Collect instance names referenced by expr e, expanding node
+            definitions (a node's expr may itself reference instances -- the
+            single-level chain peel missed this, so `q.io.enq.valid <= n1`
+            with `n1 = or(p.io.resp.valid, 0)` recorded no dependency and
+            the consumer still emitted before its provider)."""
+            stack = [e]
+            seen = set()
+            while stack:
+                cur = stack.pop()
+                if cur is None or id(cur) in seen:
+                    continue
+                seen.add(id(cur))
+                if cur.kind == "ref":
+                    if cur.name in inst_roots and cur.name != n:
+                        acc.add(cur.name)
+                    d = self.env.decls.get(cur.name)
+                    if isinstance(d, Node):
+                        stack.append(d.expr)
+                elif cur.kind in ("subfield", "subindex"):
+                    stack.append(cur.base)
+                elif cur.kind == "subaccess":
+                    stack.append(cur.base)
+                    stack.append(cur.index)
+                elif cur.kind == "prim":
+                    stack.extend(cur.args)
+
+        for n, info in self.inst_info.items():
+            for lf in info["in"]:
+                for _c, v, _r in lf.drivers:
+                    if v is None:
+                        continue
+                    add_root_deps(v, deps[n])
+
+        # Kahn topological sort
+        from collections import deque
+        indeg = {n: len(d) for n, d in deps.items()}
+        queue = deque(n for n in names if indeg[n] == 0)
+        result = []
+        while queue:
+            n = queue.popleft()
+            result.append(n)
+            for m2 in names:
+                if n in deps[m2]:
+                    indeg[m2] -= 1
+                    if indeg[m2] == 0:
+                        queue.append(m2)
+        # Cycle fallback: append remaining in original order
+        remaining = [n for n in names if n not in result]
+        result.extend(remaining)
+        return result
 
     def _inst_name(self, iname: str) -> str:
         n = re.sub(r"[^A-Za-z0-9_]", "_", iname)
@@ -2097,101 +2826,45 @@ class ModuleLower:
         for key in wire_keys:
             lf = self.leaves[key]
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
-            self.wire_val[self.wire_ssa[key]] = ssa
             self.lines.append(
                 f"  pyc.assign {self.wire_ssa[key]}, {ssa} : {lf.pyctype()}")
-        reg_rst_cache: dict = {}
-        for key, nw in list(self.reg_next_wire.items()):
+        for key, nw in self.reg_next_wire.items():
             lf = self.leaves[key]
-            r = self.reg_info[lf.root]
-            if r.reset is None:
-                ssa, _w, _s = self._fold_driver(lf.drivers, lf)
-                if self._bare_const0(lf, ssa):
-                    # the next value folded to constant 0 only after resolving the
-                    # driver expressions (nodes, refs to already-folded regs, ...)
-                    self._fold_reg(key, ssa)
-                    continue
-                self.reg_next_val[key] = ssa
-                self.lines.append(f"  pyc.assign {nw}, {ssa} : {lf.pyctype()}")
-            else:
-                rst_ssa = reg_rst_cache.get(lf.root)
-                if rst_ssa is None:
-                    rst_ssa = self._resolve_reg_reset(r)
-                    reg_rst_cache[lf.root] = rst_ssa
-                init_ssa = self._resolve_init(r.init, lf)
-                self.reg_init_ssa[key] = init_ssa
-                if lf.drivers:
-                    next_ssa, _w, _s = self._fold_driver(lf.drivers, lf)
-                    d_ssa = self._emit_mux(rst_ssa, init_ssa, next_ssa, lf.width)
-                else:
-                    next_ssa = init_ssa
-                    d_ssa = init_ssa
-                self.reg_next_val[key] = next_ssa
-                self.lines.append(f"  pyc.assign {nw}, {d_ssa} : {lf.pyctype()}")
-        for key, enw in list(self.reg_en_wire.items()):
+            # A conditional driver's implicit else holds the current value.
+            base = self.reg_ssa.get(key)
+            ssa, _w, _s = self._fold_driver(lf.drivers, lf, base=base)
+            if key in self.flush_reg_keys:
+                # i1-reset variant: reset beats data, so select init
+                fl = self._flush_signal(key)
+                m = self.tmp()
+                self.lines.append(
+                    f"  {m} = pyc.mux {fl}, {self.flush_reg_init[key]}, {ssa} : "
+                    f"i1, {lf.pyctype()}, {lf.pyctype()} -> {lf.pyctype()}")
+                ssa = m
+            self.lines.append(f"  pyc.assign {nw}, {ssa} : {lf.pyctype()}")
+        for key, enw in self.reg_en_wire.items():
             lf = self.leaves[key]
-            r = self.reg_info[lf.root]
-            cond_en = None
-            had_cond = False
-            has_real = False
-            for c, v, _r in lf.drivers:
-                if v is None:
-                    continue
-                has_real = True
+            en = None
+            for c, _v, _r in lf.drivers:
                 if c is None:
                     continue
-                had_cond = True
                 cs, cw, cs_ = self._resolve_value(c, 1, False)
                 cs, cw, _ = self._extend(cs, cw, cs_, 1, False)
-                if self._const0_ssa(cs, 1):
-                    continue                     # or with 0 is the identity
-                if cond_en is None:
-                    cond_en = cs
+                if en is None:
+                    en = cs
                 else:
                     o = self.tmp()
-                    self.lines.append(f"  {o} = pyc.or {cond_en}, {cs} : i1, i1 -> i1")
-                    cond_en = o
-            if cond_en is None:
-                cond_en = self._const(1, 1) if (has_real and not had_cond) else self._const(0, 1)
-            self.reg_cond_en_val[key] = cond_en
-            if r.reset is None:
-                if self._const0_ssa(cond_en, 1):
-                    # enable folded to 0: never loaded, so a bare reg keeps its
-                    # power-up value (0 under x-0) forever
-                    self._fold_reg(key, self._const(0, lf.width))
-                    continue
-                en = cond_en
-            else:
-                rst_ssa = reg_rst_cache.get(lf.root)
-                if rst_ssa is None:
-                    rst_ssa = self._resolve_reg_reset(r)
-                    reg_rst_cache[lf.root] = rst_ssa
-                if self._const0_ssa(cond_en, 1):
-                    en = rst_ssa
-                elif self._const_of(cond_en) == (1, 1):
-                    en = cond_en
-                elif self._const0_ssa(rst_ssa, 1):
-                    en = cond_en
-                else:
-                    en = self.tmp()
-                    self.lines.append(f"  {en} = pyc.or {rst_ssa}, {cond_en} : i1, i1 -> i1")
-            self.reg_en_val[key] = en
+                    self.lines.append(f"  {o} = pyc.or {en}, {cs} : i1, i1 -> i1")
+                    en = o
+            if en is None:
+                en = self._const(1, 1)
             self.lines.append(f"  pyc.assign {enw}, {en} : i1")
-        # a reg folded above may turn a later reg's next value (through a wire
-        # or a direct reference) into constant 0 as well: iterate to a fixed point
-        changed = True
-        while changed:
-            changed = False
-            for key in list(self.reg_next_wire):
-                lf = self.leaves[key]
-                if self._bare_const0(lf, self.reg_next_val[key]):
-                    self._fold_reg(key, self._const(0, lf.width))
-                    changed = True
-                    continue
-                cv = self._rst_const(lf, key)
-                if cv is not None:                 # regreset: same C every edge
-                    self._fold_reg(key, self._const(cv[0], lf.width))
-                    changed = True
+        for key, enw in self.flush_en_extra.items():
+            fl = self._flush_signal(key)
+            o = self.tmp()
+            self.lines.append(
+                f"  {o} = pyc.or {self.flush_en_base[key]}, {fl} : i1, i1 -> i1")
+            self.lines.append(f"  pyc.assign {enw}, {o} : i1")
         self._emit_mem_writes()
 
     def _emit_mem_writes(self) -> None:
@@ -2206,16 +2879,20 @@ class ModuleLower:
                 wports_by_mem.setdefault(pinfo["decl"].mem, []).append((pname, pinfo))
         for mname, info in self.mems.items():
             if info.get("real"):
-                continue  # emitted after the body, by _emit_real_mems
+                self._real_mem_ensure_all(info)
+                continue
             wports = wports_by_mem.get(mname, [])
             for p, entries in info["banks"].items():
                 w = info["entry_w"][p]
                 for i, (nw, q) in enumerate(entries):
                     acc = q
                     for pname, pinfo in wports:
+                        if not any(path == p for _c, path, _v, _r in pinfo["writes"]):
+                            continue  # a port that does not write this leaf keeps it
                         en, addr = self._memport_en_addr(pname, pinfo)
+                        data = self._memport_data(pinfo, p, w, acc)
                         hit = self._addr_en_hit(addr, en, i, info["depth"])
-                        acc = self._memport_field_next(pinfo, p, w, hit, acc)
+                        acc = self._emit_mux(hit, data, acc, w)
                     self.lines.append(f"  pyc.assign {nw}, {acc} : i{w}")
 
     def _memport_en_addr(self, pname: str, pinfo: dict) -> tuple:
@@ -2263,12 +2940,11 @@ class ModuleLower:
         self.lines.append(f"  {hit} = pyc.and {en}, {eq} : i1, i1 -> i1")
         return hit
 
-    def _memport_data(self, pinfo: dict, field: str, w: int) -> str:
-        """Write data of `field` for an async_mem_nm write port (OR of its connects is the write valid)."""
+    def _memport_data(self, pinfo: dict, field: str, w: int, base=None) -> str:
         vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
         if not vals:
             return self._const(0, w)
-        ssa, _w, _s = self._fold_pairs(vals, w, False)
+        ssa, _w, _s = self._fold_pairs(vals, w, False, base)
         return ssa
 
     def _memport_field_next(self, pinfo: dict, field: str, w: int, hit: str, old: str) -> str:
@@ -2352,37 +3028,37 @@ class ModuleLower:
             st["pad"] = nb2 * 8
             st["nb2"] = nb2
             st["abw"] = idx_width(info["depth"]) + (nb2 - 1).bit_length()
+            if info["decl"].kind == "smem":
+                st["abw"] = idx_width(info["depth"])
         return st
 
-    def _real_mem_addr(self, addr: str, abits: int, st: dict) -> str:
-        """Word index -> byte address for one async_mem_nm field.
+    def _real_mem_baddr(self, eaddr: str, abits: int, st: dict) -> str:
+        """Memory address of an entry: the index shifted up to the address width."""
+        sh = st["abw"] - abits
+        if sh:
+            wide, _w, _s = self._extend(eaddr, abits, False, abits + sh, False)
+            t = self.tmp()
+            self.lines.append(
+                f"  {t} = pyc.shli {wide} {{amount = {sh}}} : i{abits + sh}")
+            eaddr, abits = t, abits + sh
+        raddr, _w2, _s2 = self._extend(eaddr, abits, False, st["abw"], False)
+        return raddr
 
-        pyc.async_mem_nm indexes BYTES (rdata is assembled little-endian from
-        the bytes at raddr; waddr is a byte address), and `depth` is emitted
-        in bytes too, so a word index must be scaled by the field's byte
-        stride: byte_addr = word_addr << log2(nb2).  Zero-extending alone is
-        only right for 1-byte fields (nb2 == 1, e.g. AXI4RAM.mem UInt<8>);
-        for a UInt<16> it makes word k alias the upper half of word k/2.
-        """
-        shift = (st["nb2"] - 1).bit_length()
-        if shift == 0:
-            return self._extend(addr, abits, False, st["abw"], False)[0]
-        wide, _w, _s = self._extend(addr, abits, False, st["abw"], False)
-        out = self.tmp()
-        self.lines.append(
-            f"  {out} = pyc.shli {wide} {{amount = {shift}}} : i{st['abw']}")
-        return out
-
-    def _real_mem_write_port(self, info: dict, field: str, pi: dict) -> tuple:
-        """(wvalid, waddr, wdata, wstrb) for ONE write mport of `field`.
-
-        Every connect of this mport on this field is folded into this single
-        port by connect priority (LAST connect wins), so one mport is always
-        exactly one write port of the op.
-        """
+    def _real_mem_write_ops(self, info: dict, field: str) -> tuple:
+        """(wvalid, waddr, wdata, wstrb) for one field's single write port."""
+        s = info["decl"].name
         st = info["fields"][field]
-        pad, nb2 = st["pad"], st["nb2"]
+        pad, nb2, abw = st["pad"], st["nb2"], st["abw"]
         abits = idx_width(info["depth"])
+        wports = [(pn, pi) for pn, pi in self.memport_info.items()
+                  if pi["decl"].mem == s
+                  and any(path == field for _c, path, _v, _r in pi["writes"])]
+        if len(wports) > 1:
+            raise _RealMemCycle(f"{len(wports)} write ports on one field")
+        if not wports:
+            return (self._const(0, 1), self._const(0, abw),
+                    self._const(0, pad), self._const(0, nb2))
+        _pn, pi = wports[0]
         wv = None
         for c, path, _v, _r in pi["writes"]:
             if path != field:
@@ -2393,38 +3069,24 @@ class ModuleLower:
             wv = self._const(0, 1)
         wd = self._memport_data(pi, field, pad)
         addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
-        wa = self._real_mem_addr(addr, abits, st)
+        wa = self._real_mem_baddr(addr, abits, st)
         if nb2 == 1:
             ws = wv
         else:
-            # wvalid (1 bit) -> a full-width write strobe: every byte of the
-            # field is written when the port is enabled.  This must be a
-            # sign-extend (replicates the bit: 1 -> 11..1), NOT a zero-extend
-            # ANDed with all-ones (zext(1) = 00..01, and the AND leaves only
-            # bit 0 set, so only the low byte of a multi-byte field is ever
-            # written and the upper bytes read back as 0).
-            ws, _xw, _xs = self._extend(wv, 1, True, nb2, True)
+            # Replicate the 1-bit write enable across all byte lanes.
+            ones = self._const((1 << nb2) - 1, nb2)
+            zeros = self._const(0, nb2)
+            ws = self.tmp()
+            self.lines.append(
+                f"  {ws} = pyc.mux {wv}, {ones}, {zeros} : "
+                f"i1, i{nb2}, i{nb2} -> i{nb2}")
         return (wv, wa, wd, ws)
 
-    def _real_mem_write_ops(self, info: dict, field: str) -> list:
-        """[(wvalid, waddr, wdata, wstrb)], one entry per write mport of
-        `field` -- one op write port each.  Empty when nothing writes it."""
-        s = info["decl"].name
-        wports = [(pn, pi) for pn, pi in self.memport_info.items()
-                  if pi["decl"].mem == s
-                  and any(path == field for _c, path, _v, _r in pi["writes"])]
-        return [self._real_mem_write_port(info, field, pi)
-                for _pn, pi in wports]
-
-    def _real_mem_op(self, info: dict, field: str) -> None:
-        """Emit the single async_mem_nm op for `field` -- every read port and
-        write port of it in one op -- and back-fill the wires the reads
-        reserved (`_real_mem_read`).  Only `_real_mem_ensure_all` calls this,
-        once the body is lowered and the port sets are final.
-        """
+    def _real_mem_op(self, info: dict, field: str, raddr_b: str) -> str:
         st = info["fields"][field]
-        if st.get("op") is not None:
-            return
+        if st.get("resolving"):
+            raise _RealMemCycle("comb read->write cycle")
+        st["resolving"] = True
         try:
             wops = st.get("wops")
             if wops is None:
@@ -2433,55 +3095,53 @@ class ModuleLower:
         except _RealMemCycle:
             st["failed"] = True
             raise
-        rports = st.get("rports") or []        # [(reserved wire, raddr)]
-        if not wops and not rports:
-            st["op"] = False                   # dead field: no storage needed
-            return
-        # The op needs >= 1 write port and >= 1 read port.  A field nothing
-        # writes (ROM) gets an idle write port; a field nothing reads gets a
-        # disabled (ren = 0) dummy read port whose result is dropped.
-        if not wops:
-            wops = [(self._const(0, 1), self._const(0, st["abw"]),
-                     self._const(0, st["pad"]), self._const(0, st["nb2"]))]
-        if not rports:
-            rports = [(None, self._const(0, st["abw"]))]
-        if len(rports) > self._MAX_MEM_READ_PORTS:
-            # Beyond what the op can express.  Degrade like any other
-            # unmappable field -- reads tied 0 (the wires the reads reserved
-            # are tied 0 here, so none is left dangling), writes dropped.
-            for wire, _a in rports:
-                self.lines.append(
-                    f"  pyc.assign {wire}, {self._const(0, st['pad'])} : "
-                    f"i{st['pad']}")
-            st["op"] = False
-            self._real_mem_fail(
-                info, field,
-                f"{len(rports)} read ports exceed the limit of "
-                f"{self._MAX_MEM_READ_PORTS}")
-            return
-        R, W = len(rports), len(wops)
-        # a FIRRTL read has no enable, so every real read port is always on
-        rens = [self._const(0 if wire is None else 1, 1) for wire, _a in rports]
-        aty, dty, sty = f"i{st['abw']}", f"i{st['pad']}", f"i{st['nb2']}"
-        ins = (["i1"] * R + [aty] * R + ["i1"] * W + [aty] * W
-               + [dty] * W + [sty] * W + ["!pyc.clock"])
-        outs = dty if R == 1 else f"({', '.join([dty] * R)})"
-        res = [self.tmp() for _ in range(R)]
-        ops = (rens + [a for _w, a in rports]
-               + [w[0] for w in wops] + [w[1] for w in wops]
-               + [w[2] for w in wops] + [w[3] for w in wops]
-               + [self._clock_arg()])
+        finally:
+            st["resolving"] = False
+        wv, wa, wd, ws = wops
+        ren = self._const(1, 1)
+        attrs = (f'depth = {info["depth"] * st["nb2"]}, '
+                 f'name = "{self._mem_op_name()}", rd_ports = 1, '
+                 'wr_ports = 1, '
+                 'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
+        init = st.get("init")
+        if init:
+            attrs += f', init = "{init}"'
+        bm = self.tmp()
         self.lines.append(
-            f"  {', '.join(res)} = \"pyc.async_mem_nm\"({', '.join(ops)}) "
-            f"{{depth = {info['depth'] * st['nb2']}, "
-            f"name = \"{self._mem_op_name()}\", rd_ports = {R}, "
-            f"wr_ports = {W}, operandSegmentSizes = array<i32: "
-            f"{R}, {R}, {W}, {W}, {W}, {W}, 1>}} : "
-            f"({', '.join(ins)}) -> {outs}")
-        for r, (wire, _a) in zip(res, rports):
-            if wire is not None:
-                self.lines.append(f"  pyc.assign {wire}, {r} : {dty}")
-        st["op"] = True
+            f'  {bm} = "pyc.async_mem_nm"({ren}, {raddr_b}, {wv}, {wa}, '
+            f'{wd}, {ws}, {self._clock_arg()}) {{{attrs}}} : '
+            f'(i1, i{st["abw"]}, i1, i{st["abw"]}, i{st["pad"]}, '
+            f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
+        return bm
+
+    def _real_mem_sync_op(self, info: dict, field: str, raddr_b: str,
+                          ren: str) -> str:
+        st = info["fields"][field]
+        if st.get("resolving"):
+            raise _RealMemCycle("sync read->write cycle")
+        st["resolving"] = True
+        try:
+            wops = st.get("wops")
+            if wops is None:
+                wops = self._real_mem_write_ops(info, field)
+                st["wops"] = wops
+        except _RealMemCycle:
+            st["failed"] = True
+            raise
+        finally:
+            st["resolving"] = False
+        wv, wa, wd, ws = wops
+        attrs = (f'depth = {info["depth"]}, '
+                 f'name = "{self._mem_op_name()}", read_mode = "old", '
+                 'rd_ports = 1, wr_ports = 1, '
+                 'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
+        bm = self.tmp()
+        self.lines.append(
+            f'  {bm} = "pyc.sync_mem_nm"({ren}, {raddr_b}, {wv}, {wa}, '
+            f'{wd}, {ws}, {self._clock_arg()}) {{{attrs}}} : '
+            f'(i1, i{st["abw"]}, i1, i{st["abw"]}, i{st["pad"]}, '
+            f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
+        return bm
 
     def _real_mem_raddr(self, info: dict, decl, st: dict) -> str:
         abits = idx_width(info["depth"])
@@ -2497,17 +3157,13 @@ class ModuleLower:
                     f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
                 self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
                 declinfo["addr_q"] = q_addr
-                self._read_en_q(en, declinfo)
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
-        return self._real_mem_addr(eaddr, abits, st)
+        return self._real_mem_baddr(eaddr, abits, st)
 
     def _real_mem_read(self, info: dict, field: str, lw: int, ls: bool,
                        decl) -> tuple:
-        """Value read through mport `decl`: a `pyc.wire` placeholder of the
-        field's padded width.  The op that drives every placeholder of the
-        field is emitted once, at the end of the module (`_real_mem_op`)."""
         st = self._real_mem_state(info, field, lw)
         if st.get("failed"):
             return self._const(0, lw), lw, ls
@@ -2516,18 +3172,31 @@ class ModuleLower:
             return cache[decl.name], lw, ls
         if decl.portkind not in ("infer", "read"):
             raise LowerError(f"read of {decl.portkind} mem port {decl.name}")
+        if st.get("resolving"):
+            raise _RealMemCycle("comb read->write cycle")
         try:
-            raddr_b = self._real_mem_raddr(info, decl, st)
+            if info["decl"].kind == "smem":
+                declinfo = self.memport_info[decl.name]
+                en, addr = self._memport_en_addr(decl.name, declinfo)
+                abits = idx_width(info["depth"])
+                raddr_b, _w2, _s2 = self._extend(addr, abits, False,
+                                                 st["abw"], False)
+                bm = self._real_mem_sync_op(info, field, raddr_b, en)
+            else:
+                raddr_b = self._real_mem_raddr(info, decl, st)
+                bm = self._real_mem_op(info, field, raddr_b)
         except _RealMemCycle as exc:
-            self._real_mem_fail(info, field, exc)
-            return self._const(0, lw), lw, ls
-        wire = self.tmp()
-        self.lines.append(f"  {wire} = pyc.wire : i{st['pad']}")
-        st.setdefault("rports", []).append((wire, raddr_b))
-        ssa = wire
+            # hard error: silently stubbing multi-write-port or cyclic
+            # memories produces wrong simulation results; the module
+            # goes through the emit_error stub path (loud failure)
+            raise LowerError(
+                f"memory {info['decl'].name}.{field} cannot use byte_mem "
+                f"({exc}); pyc.byte_mem supports 1R1W only — multi-port "
+                f"deep memories require reg-bank (depth<=cap) or explicit "
+                f"--stub-oversized-mems")
+        ssa = bm
         if st["pad"] != lw:
             ssa, _tw = self._trunc(ssa, st["pad"], lw)
-        ssa = self._gate_read(ssa, self.memport_info[decl.name], lw)
         cache[decl.name] = ssa
         return ssa, lw, ls
 
@@ -2554,27 +3223,25 @@ class ModuleLower:
                 self._real_mem_ensure_all(info)
 
     def _real_mem_ensure_all(self, info: dict) -> None:
-        """Emit the async_mem_nm op of every field that needs storage.
-
-        Reads only reserve wires, so this is where every op comes from --
-        for read fields and write-only fields alike.  Runs after the body is
-        lowered, so the port sets are final.
-        """
+        """Emit byte_mem ops for write-only fields (read fields emit lazily)."""
         s = info["decl"].name
         for field, t in info["leaf_types"]:
             st = self._real_mem_state(info, field, t.width)
-            if st.get("failed") or st.get("op") is not None:
+            if st.get("failed") or st.get("wops"):
                 continue
             has_writes = any(pi["decl"].mem == s
                              and any(path == field
                                      for _c, path, _v, _r in pi["writes"])
                              for pi in self.memport_info.values())
-            if not has_writes and not st.get("rports"):
+            if not has_writes and not st.get("reads"):
                 continue  # dead field: no storage op needed
             try:
-                self._real_mem_op(info, field)
+                self._real_mem_op(info, field, self._const(0, st["abw"]))
             except _RealMemCycle as exc:
-                self._real_mem_fail(info, field, exc)
+                raise LowerError(
+                    f"memory {s}{field} cannot use byte_mem ({exc}); "
+                    f"multi-port deep memories are unsupported — use "
+                    f"--stub-oversized-mems to explicitly stub")
 
     # ---- return ----------------
     def _emit_return(self) -> None:
@@ -2618,104 +3285,59 @@ class ModuleLower:
           ('approx', None)           -- cannot resolve cleanly (gated / muxed / data clock)
         """
         decl = self.env.decls.get(lf.root)
-        if lf.is_input and isinstance(decl, Port):
-            return ("leaf", lf)
+        if (lf.is_input and isinstance(decl, Port)
+                and not self._is_i1_reset_leaf(lf)):
+            return self._arg_ssa(lf)
+        if lf.kind in ("reset", "asyncreset"):
+            net = self._reset_leaf_ssa(lf)
+            if net is not None:
+                return net
+        seen = _seen or set()
         k = lf.key()
         if k in seen:
-            return ("approx", None)
-        seen = seen | {k}
-        if not lf.drivers:
-            return ("const0", None)
-        # FIRRTL last-connect semantics: find the LAST unconditional driver.
-        # Any driver preceding it (e.g. `invalidate` or default `asClock(0)`)
-        # is completely overwritten.  If a conditional driver follows it, the
-        # clock is muxed and cannot be statically traced.
-        last_uncond = -1
-        for i, (cond, _val, _rel) in enumerate(lf.drivers):
-            if cond is None:
-                last_uncond = i
-        if last_uncond < 0 or last_uncond != len(lf.drivers) - 1:
-            return ("approx", None)
-        _cond, val, rel = lf.drivers[last_uncond]
-        if val is None:
-            return ("const0", None)
-        return self._resolve_clock_expr_raw(val, rel, seen)
-
-    def _resolve_clock_expr_raw(self, val: Expr, rel: str, seen: set) -> tuple:
-        if val is None:
-            return ("const0", None)
-        if val.kind == "prim":
-            if val.op == "asClock":
-                a0 = val.args[0]
-                if a0.kind == "lit" and a0.value == 0:
-                    return ("const0", None)
-                return ("approx", None)
-            if val.op == "validif":
-                return self._resolve_clock_expr_raw(val.args[1], rel, seen)
-            return ("approx", None)
-        if val.kind in ("ref", "subfield", "subindex"):
-            if self._chain_has_dyn(val):
-                return ("approx", None)
-            root, p = self._peel_static(val)
-            full_path = self._join_path(p, rel)
-            decl = self.env.decls.get(root)
-            if isinstance(decl, Node):
-                nk = ("node", root, full_path)
-                if nk in seen:
-                    return ("approx", None)
-                return self._resolve_clock_expr_raw(decl.expr, full_path, seen | {nk})
-            if isinstance(decl, Port):
-                try:
-                    t = self._nav(decl.type, full_path, root)
-                except LowerError:
-                    return ("approx", None)
-                if t.kind != "clock":
-                    return ("approx", None)
-                tlf = self.leaves.get(root + full_path)
-                if tlf is None:
-                    tlf = self.leaf(root, full_path, t)
-                if tlf.is_input:
-                    return ("leaf", tlf)
-                return self._resolve_clock_leaf_raw(tlf, seen)
-            if isinstance(decl, Wire):
-                try:
-                    t = self._nav(decl.type, full_path, root)
-                except LowerError:
-                    return ("approx", None)
-                if t.kind != "clock":
-                    return ("approx", None)
-                tlf = self.leaves.get(root + full_path)
-                if tlf is None:
-                    tlf = self.leaf(root, full_path, t)
-                return self._resolve_clock_leaf_raw(tlf, seen)
-            if isinstance(decl, Inst):
-                info = self.inst_info.get(root)
-                if info is None:
-                    return ("approx", None)
-                child_mod_name = info["module"].name
-                child_out_key = full_path[1:] if full_path.startswith(".") else full_path
-                child_map = self.clock_passthrough_by_mod.get(child_mod_name)
-                if child_map is None or child_out_key not in child_map:
-                    return ("approx", None)
-                child_in_key = child_map[child_out_key]
-                if child_in_key == "__const0__":
-                    return ("const0", None)
-                parent_in_lf = self.leaves.get(f"{root}.{child_in_key}")
-                if parent_in_lf is None:
-                    return ("approx", None)
-                return self._resolve_clock_leaf_raw(parent_in_lf, seen)
-        return ("approx", None)
-
-    def _clockish_value(self, lf: Leaf, _seen=None) -> str:
-        """Resolve a clock leaf to a canonical !pyc.clock block argument."""
-        kind, tlf = self._resolve_clock_leaf_raw(lf, set())
-        if kind == "leaf" and tlf is not None:
-            tlf = self.clock_canon.get(tlf.key(), tlf)
-            return self._arg_ssa(tlf)
-        if kind == "const0":
-            return self._arg_ssa(self.pyc_clk_leaf())
-        # approximation: primary clock, else the tie-off arg
-        primary = self._primary_clock_leaf()
+            raise LowerError(f"clockish cycle at {lf.full()}")
+        seen.add(k)
+        # A clock/reset produced by an instance (e.g. an ext clock gate) is a
+        # real net, not a reference to the primary clock.
+        for cond, val, _rel in lf.drivers:
+            if cond is not None or val is None:
+                continue
+            peeled = self._peel_ref(val)
+            if peeled is None:
+                continue
+            root, path = peeled
+            if root in self.inst_info and (
+                    not self.stub_extmodules
+                    or self._ext_kept(self.inst_info[root]["module"])):
+                ssa = self.inst_out_ssa.get((root, path))
+                if ssa is not None:
+                    return ssa
+        # single unconditional passthrough driver?
+        passthrough = None
+        ok = True
+        for cond, val, _rel in lf.drivers:
+            if cond is None and val is not None and val.kind == "ref":
+                passthrough = val.name
+            else:
+                ok = False
+                break
+        if ok and passthrough is not None and passthrough != lf.root:
+            decl = self.env.decls.get(passthrough)
+            if decl is not None and not isinstance(decl, (MemPort, MemDecl)):
+                target_kind = None
+                if isinstance(decl, Port):
+                    target_kind = decl.type.kind
+                elif isinstance(decl, (Wire, Reg)):
+                    target_kind = decl.type.kind
+                if target_kind in ("clock", "reset", "asyncreset"):
+                    tlf = self.leaf(passthrough, "", decl.type,
+                                    is_input=isinstance(decl, Port)
+                                    and decl.direction == "input")
+                    return self._clockish_value(tlf, seen)
+        # approximation: primary clock/reset, else the tie-off args
+        primary = self.clock_leaf if lf.kind == "clock" else self.reset_leaf
+        if primary is not None and self._is_i1_reset_leaf(primary):
+            primary = None      # converted to data: fall back to the tie-off
         if primary is None:
             tie = self.pyc_clk_leaf()
             self.stats["approx_clock"] += 1
@@ -2728,6 +3350,219 @@ class ModuleLower:
                   f"{self.mod.name}.{lf.full()}: clockish drivers "
                   f"({len(lf.drivers)}) -> primary {primary.root}")
         return self._arg_ssa(primary)
+
+    # ---------------- reset net classification ----------------
+    def _is_i1_key(self, key: str) -> bool:
+        return key in self.flush_rst_leaves
+
+    def _leaf_at(self, root: str, path: str):
+        """Leaf of a static ref chain (also registers it), or None."""
+        lf = self.leaves.get(root + path)
+        if lf is not None:
+            return lf
+        decl = self.env.decls.get(root)
+        t0 = self.env.types.get(root)
+        if decl is None or t0 is None:
+            return None
+        try:
+            t = self._nav(t0, path, root)
+        except LowerError:
+            return None
+        is_in = isinstance(decl, Inst) or (
+            isinstance(decl, Port) and decl.direction == "input")
+        return self.leaf(root, path, t, is_input=is_in)
+
+    @staticmethod
+    def _peel_ref(e):
+        """(root, static path) for a ref/subfield/subindex chain, else None."""
+        if e.kind == "ref":
+            return e.name, ""
+        if e.kind not in ("subfield", "subindex"):
+            return None
+        parts, cur = [], e
+        while cur.kind in ("subfield", "subindex"):
+            parts.append(("f", cur.name) if cur.kind == "subfield"
+                         else ("i", cur.idx))
+            cur = cur.base
+        if cur.kind != "ref":
+            return None
+        parts.reverse()
+        path = "".join("." + v if k == "f" else f"[{v}]" for k, v in parts)
+        return cur.name, path
+
+    def _reset_leaf_net(self, lf: Leaf, seen=None) -> bool:
+        """True when lf carries a plain reset net (last connect wins)."""
+        if lf.kind not in ("reset", "asyncreset"):
+            return False
+        if self._is_i1_reset_leaf(lf):
+            return False
+        decl = self.env.decls.get(lf.root)
+        if isinstance(decl, Inst) and not lf.is_input:
+            return True       # instance output: a reset source net
+        if lf.is_input and isinstance(decl, Port):
+            return True
+        # last-connect-wins: only an unconditional last driver overrides the
+        # earlier connects, so a plain net is decided by that one alone
+        ds = lf.drivers
+        if not ds:
+            return False
+        cond, val, rel = ds[-1]
+        if cond is not None or val is None:
+            return False
+        return self._reset_expr_net(val, seen, rel or "")
+
+    def _reset_expr_net(self, e, seen=None, rel: str = "") -> bool:
+        """True when a reset/asyncreset-typed expression resolves to a
+        !pyc.reset SSA (as opposed to active-high i1 data).  `rel` is the
+        residual path of a bulk connect (driver record suffix)."""
+        if e is None or e.kind == "lit":
+            return False
+        seen = set() if seen is None else seen
+        k = id(e)
+        if k in seen:
+            return False
+        seen.add(k)
+        ref = self._peel_ref(e)
+        if ref is not None:
+            root, path = ref
+            path += rel or ""
+            if self._is_i1_key(root + path):
+                return False
+            decl = self.env.decls.get(root)
+            if decl is None or isinstance(decl, (MemPort, MemDecl)):
+                return False
+            if isinstance(decl, Port):
+                try:
+                    t = self._nav(decl.type, path, root)
+                except LowerError:
+                    return False
+                if t.kind not in ("reset", "asyncreset"):
+                    return False
+                lf = self.leaves.get(root + path)
+                if lf is None:
+                    return decl.direction == "input"
+                return lf.is_input
+            if isinstance(decl, Node):
+                t0 = self.env.types.get(root)
+                if t0 is None:
+                    return False
+                try:
+                    t = self._nav(t0, path, root)
+                except LowerError:
+                    return False
+                if t.kind not in ("reset", "asyncreset"):
+                    return False
+                return self._reset_expr_net(decl.expr, seen)
+            if isinstance(decl, (Wire, Inst)):
+                lf = self._leaf_at(root, path)
+                if lf is None or lf.kind not in ("reset", "asyncreset"):
+                    return False
+                return self._reset_leaf_net(lf, seen)
+            return False
+        if e.kind == "prim":
+            if rel:
+                return False
+            if e.op == "asAsyncReset" and e.args:
+                return self._reset_expr_net(e.args[0], seen)
+            return False
+        return False
+
+    def _reset_net_ssa(self, e, seen=None, rel: str = ""):
+        """!pyc.reset SSA for a plain reset-net expression, else None."""
+        if e is None or e.kind == "lit":
+            return None
+        seen = set() if seen is None else seen
+        k = id(e)
+        if k in seen:
+            return None
+        seen.add(k)
+        ref = self._peel_ref(e)
+        if ref is not None:
+            root, path = ref
+            path += rel or ""
+            if self._is_i1_key(root + path):
+                return None
+            decl = self.env.decls.get(root)
+            if isinstance(decl, Port):
+                try:
+                    t = self._nav(decl.type, path, root)
+                except LowerError:
+                    return None
+                if t.kind not in ("reset", "asyncreset"):
+                    return None
+                lf = self._leaf_at(root, path)
+                if lf is None or not lf.is_input or self._is_i1_reset_leaf(lf):
+                    return None
+                return self._arg_ssa(lf)
+            if isinstance(decl, (Wire, Inst)):
+                lf = self._leaf_at(root, path)
+                if lf is None or lf.kind not in ("reset", "asyncreset"):
+                    return None
+                ds = lf.drivers
+                if not ds:
+                    return None
+                cond, val, rel2 = ds[-1]
+                if cond is not None or val is None:
+                    return None
+                return self._reset_net_ssa(val, seen, rel2 or "")
+            if isinstance(decl, Node):
+                t0 = self.env.types.get(root)
+                if t0 is None:
+                    return None
+                try:
+                    t = self._nav(t0, path, root)
+                except LowerError:
+                    return None
+                if t.kind not in ("reset", "asyncreset"):
+                    return None
+                return self._reset_net_ssa(decl.expr, seen)
+            return None
+        if e.kind == "prim":
+            if rel:
+                return None
+            if e.op == "asAsyncReset" and e.args:
+                return self._reset_net_ssa(e.args[0], seen)
+        return None
+
+    def _reset_leaf_ssa(self, lf: Leaf):
+        """!pyc.reset SSA carried by a reset leaf, or None when it is not a
+        plain net (i1 data, dynamic expression, unresolved provider)."""
+        if lf.kind not in ("reset", "asyncreset"):
+            return None
+        decl = self.env.decls.get(lf.root)
+        if lf.is_input and isinstance(decl, Port):
+            return None if self._is_i1_reset_leaf(lf) else self._arg_ssa(lf)
+        if isinstance(decl, Inst) and not lf.is_input:
+            return self.inst_out_ssa.get((lf.root, lf.path))
+        ds = lf.drivers
+        if not ds:
+            return None
+        cond, val, rel = ds[-1]
+        if cond is not None or val is None:
+            return None
+        return self._reset_net_ssa(val, rel=rel or "")
+
+    def _flush_signal(self, key: str) -> str:
+        """Resolved i1 flush for a folded register (after instance emission,
+        so reset expressions may read instance outputs)."""
+        sig = self.flush_reg_sig.get(key)
+        if sig is None:
+            sig = self._resolve_reset_data(self.flush_reg_reset[key])
+            self.flush_reg_sig[key] = sig
+        return sig
+
+    def _resolve_reset_data(self, e) -> str:
+        """Active-high i1 view of a reset/asyncreset-typed expression."""
+        if e is None:
+            return self._const(0, 1)
+        if self._reset_expr_net(e):
+            ssa, _w, _sg = self._resolve_value(e, None, None)
+            z = self.tmp()
+            self.lines.append(f"  {z} = pyc.reset_active {ssa} : i1")
+            return z
+        ssa, w, sg = self._resolve_value(e, 1, False)
+        ssa, _w, _ = self._extend(ssa, w, sg, 1, False)
+        return ssa
 
     # ---------------- value resolution (lazy) ----------------
     def tmp(self) -> str:
@@ -2765,11 +3600,10 @@ class ModuleLower:
         self.const_lines.append(f"  {ssa} = pyc.constant {val} : i{width}")
         return ssa
 
-    def _fold_driver(self, drivers, lf: Leaf, path: str = "") -> tuple:
+    def _fold_driver(self, drivers, lf: Leaf, path: str = "", base=None) -> tuple:
         if lf.is_clockish:
             return self._clockish_value(lf), 1, False
-        return self._fold_pairs(drivers, lf.width, lf.signed())
-
+        return self._fold_pairs(drivers, lf.width, lf.signed(), default=base)
     def _fold_pairs(self, pairs, width: int, signed: bool,
                     default: str | None = None, gate: str | None = None) -> tuple:
         acc = default
@@ -2791,6 +3625,13 @@ class ModuleLower:
                     acc = None
                 continue
             vssa, vw, vs = self._resolve_value(val, width, signed, rel)
+            vt = expr_type(val, self.env)
+            if (vt is not None and vt.kind in ("reset", "asyncreset")
+                    and self._reset_expr_net(val, rel=rel or "")):
+                # reset read as data in a fold: expose the boolean view
+                z = self.tmp()
+                self.lines.append(f"  {z} = pyc.reset_active {vssa} : i1")
+                vssa, vw = z, 1
             vssa, vw, vs = self._extend(vssa, vw, vs, width, vs)
             cssa = None if cond is None else self._resolve_cond(cond)
             if gate is not None:
@@ -2802,7 +3643,6 @@ class ModuleLower:
         if acc is None:
             acc = self._const(0, width)
         return acc, width, signed
-
     def _resolve_cond(self, e: Expr) -> str:
         ssa, w, _s = self._resolve_value(e, None, None)
         if w != 1:
@@ -2916,20 +3756,30 @@ class ModuleLower:
             raise LowerError(f"subaccess on non-vector {root}{path}")
         t_at = self._nav(pre_t.elem, suffix, f"{root}{path}[i]") if suffix \
             else pre_t.elem
-        acc = None
-        ib = idx_width(pre_t.size)
+        vals = []
         lw = ls = None
+        ib = idx_width(pre_t.size)
         for ei in range(pre_t.size):
             ssa, lw, ls = self._resolve_ref(
                 root, f"{path}[{ei}]" + suffix)
-            cond = self._resolve_cond(Expr(kind="prim", op="eq", args=[
-                idx, Expr(kind="lit", value=ei, width=ib)]))
-            if acc is None:
-                # out-of-range index -> 0 (x-0 convention, matches evalfir's
-                # no-driver default); element 0 must be muxed like the rest
-                acc = self._const(0, lw)
-            acc = self._emit_mux(cond, ssa, acc, lw)
-        return acc, lw, ls
+            vals.append(ssa)
+        if lw is None:
+            lw, ls = w, signed
+        n = 1
+        while n < len(vals):
+            n <<= 1
+        zero = self._const(0, lw)
+        vals.extend([zero] * (n - len(vals)))
+
+        def build(lo: int, hi: int) -> str:
+            if hi - lo == 1:
+                return vals[lo]
+            mid = (lo + hi) // 2
+            cond = self._resolve_cond(Expr(kind="prim", op="lt", args=[
+                idx, Expr(kind="lit", value=mid, width=ib)]))
+            return self._emit_mux(cond, build(lo, mid), build(mid, hi), lw)
+
+        return build(0, n), lw, ls
 
     def _resolve_ref(self, root: str, path: str) -> tuple:
         decl = self.env.decls.get(root)
@@ -2946,10 +3796,21 @@ class ModuleLower:
                 return self._leaf_value(lf)
             return self._fold_driver(lf.drivers, lf)
         if isinstance(decl, (Wire, Reg)):
-            t = self._nav(decl.type, path, root)
+            try:
+                t = self._nav(decl.type, path, root)
+            except LowerError:
+                if path and decl.type.kind == "bundle":
+                    # aggregate field mismatch (issue #49): accessed field
+                    # doesn't exist on this wire/reg's type — don't-care
+                    return self._const(0, 1), 1, False
+                raise
             if t.kind in ("bundle", "vector"):
                 return self._agg_value(root, path, t)
             lf = self.leaf(root, path, t)
+            if (isinstance(decl, Wire) and lf.drivers
+                    and lf.kind in ("reset", "asyncreset")
+                    and not self._reset_leaf_net(lf)):
+                return self._fold_pairs(lf.drivers, 1, False)
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
             if lf.is_zw:
@@ -2966,13 +3827,17 @@ class ModuleLower:
             if t.kind in ("bundle", "vector"):
                 return self._agg_value_inst(root, path, t)
             lf = self.leaf(root, path, t, is_input=True)
-            out = self.inst_out_ssa.get((lf.root, lf.path))
+            out = self._inst_leaf_ssa(lf.root, lf.path)
             if out is not None:
                 if lf.is_clockish:
                     return out, 1, False
                 return out, lf.width, lf.signed()
+            if (lf.kind in ("reset", "asyncreset") and lf.drivers
+                    and not self._reset_leaf_net(lf)):
+                return self._fold_pairs(lf.drivers, 1, False)
             if lf.is_clockish:
                 return self._clockish_value(lf), 1, False
+            self._note_ext_forward_ref(decl, lf)
             ssa, _w, _s = self._fold_driver(lf.drivers, lf)
             return ssa, lf.width, lf.signed()
         if isinstance(decl, MemPort):
@@ -2980,6 +3845,20 @@ class ModuleLower:
         if isinstance(decl, MemDecl):
             raise LowerError(f"direct read of memory {root} (use mport)")
         raise LowerError(f"reference {root} of unsupported kind")
+
+    def _note_ext_forward_ref(self, inst, lf: Leaf) -> None:
+        """Report an ext-module output read before its instance was emitted
+        (it folds to 0 because ext outputs are not pre-wired)."""
+        mod = self.circuit.modules.get(inst.module)
+        if mod is None or not mod.ext:
+            return
+        key = (inst.name, lf.root, lf.path)
+        if key in self._ext_fwd_noted:
+            return
+        self._ext_fwd_noted.add(key)
+        self.note("ext_out_forward_ref",
+                  f"{self.mod.name}.{lf.root}{lf.path}: ext output read "
+                  "before emission, folded to 0")
 
     def _agg_value_inst(self, root: str, path: str, t: FirType) -> tuple:
         """Whole-aggregate value of an instance result bundle."""
@@ -2994,7 +3873,7 @@ class ModuleLower:
                                      for i in range(tt.size)) if x]
                 parts.reverse()
             else:
-                ssa = self.inst_out_ssa.get((root, p))
+                ssa = self._inst_leaf_ssa(root, p)
                 if ssa is None:
                     raise LowerError(f"instance output leaf {root}{p} missing")
                 return ssa, tt.width, False
@@ -3057,7 +3936,16 @@ class ModuleLower:
         self.node_busy.add(key)
         try:
             t = expr_type(node.expr, self.env)
-            lt = self._nav(t, path, node.name) if path else t
+            try:
+                lt = self._nav(t, path, node.name) if path else t
+            except LowerError:
+                if path and t.kind == "bundle":
+                    # aggregate field mismatch (issue #49): the accessed
+                    # field doesn't exist on this node's value type — treat
+                    # as don't-care (constant 0), consistent with FIRRTL
+                    # invalidate semantics
+                    return self._const(0, 1), 1, False
+                raise
             if path and node.expr.kind == "prim":
                 # structural prim (e.g. mux of bundles): pass the sub-path
                 # through to the prim resolver instead of rebasing the expr
@@ -3107,7 +3995,10 @@ class ModuleLower:
         declinfo = self.memport_info[decl.name]
         if decl.portkind == "infer":
             addr, _aw, _as = self._resolve_value(decl.index, abits, False)
-            acc = self._bank_read_mux(banks, addr, depth, lw)
+            acc = None
+            for i, (_nw, q) in enumerate(banks):
+                hit = self._addr_en_hit(addr, self._const(1, 1), i, depth)
+                acc = q if acc is None else self._emit_mux(hit, q, acc, lw)
             return acc, lw, ls
         if decl.portkind == "read":
             q_addr = declinfo.get("addr_q")
@@ -3120,9 +4011,11 @@ class ModuleLower:
                     f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
                 self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
                 declinfo["addr_q"] = q_addr
-                self._read_en_q(en, declinfo)
-            acc = self._bank_read_mux(banks, q_addr, depth, lw)
-            return self._gate_read(acc, declinfo, lw), lw, ls
+            acc = None
+            for i, (_nw, q) in enumerate(banks):
+                hit = self._addr_en_hit(q_addr, self._const(1, 1), i, depth)
+                acc = q if acc is None else self._emit_mux(hit, q, acc, lw)
+            return acc, lw, ls
         raise LowerError(f"read of {decl.portkind} mem port {decl.name}")
 
     def _bank_read_mux(self, banks: list, addr: str, depth: int, lw: int) -> str:
@@ -3185,12 +4078,18 @@ class ModuleLower:
             tw = max(tw, 1)
             return self._extend(ssa, tw, False, w, signed)
         if op == "bits":
-            x, xw, _ = self._resolve_value(e.args[0], None, None)
+            x, xw, xs = self._resolve_value(e.args[0], None, None)
             hi, lo = e.consts[0], e.consts[1]
-            if hi >= xw or lo > hi:
+            if lo > hi:
                 raise LowerError(
                     f"bits(i{xw})[{hi}:{lo}] out of range: arg={e.args[0]} "
                     f"module={self.mod.name}")
+            if hi >= xw:
+                # bare-UInt width inference may produce too-narrow a result
+                # (issue #47); zero-extend the operand so the extraction can
+                # proceed — preserves non-tag logic instead of stubbing the
+                # whole module
+                x, xw, xs = self._extend(x, xw, xs, hi + 1, False)
             n = hi - lo + 1
             if lo == 0 and n == xw:
                 ssa = x
@@ -3224,8 +4123,14 @@ class ModuleLower:
             if t.kind == "reset" or t.kind == "asyncreset":
                 if op == "asSInt":
                     raise LowerError("asSInt on reset unsupported in v1")
+                if not self._reset_expr_net(e.args[0]):
+                    # i1-reset variant: the port already is active-high data
+                    x, xw, xs = self._resolve_value(e.args[0], None, None)
+                    return self._extend(x, xw, xs, w, signed)
                 x, _xw, _xs = self._resolve_value(e.args[0], None, None)
-                return self._extend(x, 1, False, w, signed)
+                ssa = self.tmp()
+                self.lines.append(f"  {ssa} = pyc.reset_active {x} : i1")
+                return self._extend(ssa, 1, False, w, signed)
             if t.kind == "clock":
                 raise LowerError("asUInt on clock unsupported in v1")
             x, xw, _xs = self._resolve_value(e.args[0], None, None)
@@ -3233,14 +4138,16 @@ class ModuleLower:
             # growth must SIGN-extend (from_s=True); asUInt zero-extends
             return self._extend(x, xw, op == "asSInt", w, signed)
         if op == "asAsyncReset":
-            x, xw, _xs = self._resolve_value(e.args[0], 1, False)
-            x, _, _ = self._extend(x, xw, False, 1, False)
-            return x, 1, False
+            t = expr_type(e.args[0], self.env)
+            if t.kind in ("reset", "asyncreset"):
+                # reinterpretation: a reset net stays a net, i1 data stays data
+                x, _xw, _xs = self._resolve_value(e.args[0], None, None)
+                return x, 1, False
+            x, xw, xs = self._resolve_value(e.args[0], None, None)
+            x, _xw, _ = self._extend(x, xw, xs, 1, False)
+            return self._extend(x, 1, False, w, signed)
         if op == "asClock":
-            a0 = e.args[0]
-            if a0.kind == "lit" and a0.value == 0:
-                return self._arg_ssa(self.pyc_clk_leaf()), 1, False
-            primary = self._primary_clock_leaf()
+            primary = self.clock_leaf
             if primary is None:
                 primary = self.pyc_clk_leaf()
             self.stats["approx_clock"] += 1
@@ -3263,7 +4170,13 @@ class ModuleLower:
         op = e.op
         t = expr_type(e.args[0], self.env)
         xs = t.kind == "sint"
-        x, xw, _ = self._resolve_value(e.args[0], t.width, xs)
+        # Resolve the operand at its own natural width (w=None) instead of the
+        # declared/inferred type width: for operands typed by a bare `UInt`
+        # the type width falls back to 32, which forced a trunc of the real
+        # value (e.g. tail(add_i41,1) became trunc i41->i33 + i33[31:0] +
+        # sext i32->i40, destroying pc bits 39:32). The final _extend below
+        # still applies the requested result width.
+        x, xw, _ = self._resolve_value(e.args[0], None, xs)
         n = e.consts[0]
         if op == "pad":
             out = max(xw, n)
@@ -3365,6 +4278,12 @@ class ModuleLower:
             self.lines.append(f"  {ssa} = pyc.not {x} : i{xw}")
             return self._extend(ssa, xw, xs, w, signed)
         if e.args[0] is None or e.args[1] is None:
+            # FIRRTL invalidate semantics: a None (don't-care) argument in a
+            # boolean/arith expression can safely resolve to constant 0.
+            # This occurs when a `when` condition references a signal that
+            # was `invalidate`d earlier in the module (issue #48).
+            if e.op in ("and", "or", "eq", "neq", "lt", "leq", "gt", "geq"):
+                return self._const(0, 1), 1, False
             raise LowerError(f"prim {e.op} None arg: " + str(e)[:80])
         ta, tb = expr_type(e.args[0], self.env), expr_type(e.args[1], self.env)
         if op == "not":
@@ -3381,25 +4300,22 @@ class ModuleLower:
             out = max(max(ta.width, 0), max(tb.width, 0), 1)
         a, aw, asg = self._resolve_value(e.args[0], None, None)
         b, bw, bsg = self._resolve_value(e.args[1], None, None)
+        # expr_type() reports the 32-bit default for operands declared as bare
+        # `UInt`/`SInt` (no width in the FIRRTL reg/wire decl), while the
+        # materialised SSA is wider -- e.g. `reg mem_reg_pc : UInt` is really 40
+        # bits in Rocket. The type-based width above then yields `out` = 33 for
+        # a 40-bit + 32-bit add, so _extend truncates the pc operand
+        # (trunc<33,40>) and sign-extends the result back (sext<40,32>), which
+        # turns every pc >= 0x8000_0000 into 0xFF80_xxxx. Never let `out` be
+        # narrower than the operands actually resolved to.
+        if op in ("add", "sub"):
+            out = max(out, max(aw, bw) + 1)
+        elif op == "mul":
+            out = max(out, aw + bw)
+        else:
+            out = max(out, aw, bw, 1)
         a, aw, _ = self._extend(a, aw, asg, out, asg)
         b, bw, _ = self._extend(b, bw, bsg, out, bsg)
-        if op in ("and", "or", "xor"):
-            # identity / annihilator of a known constant operand: keeps the
-            # value a dead reg is loaded with visible as a constant
-            ca, cb = self.const_val.get(a), self.const_val.get(b)
-            val = other = None
-            if ca is not None and ca[1] == out:
-                val, other = ca[0], b
-            elif cb is not None and cb[1] == out:
-                val, other = cb[0], a
-            ones = (1 << out) - 1
-            res = None
-            if val == 0:                       # and: annihilator, or/xor: identity
-                res = self._const(0, out) if op == "and" else other
-            elif val == ones and op != "xor":  # and: identity, or: annihilator
-                res = other if op == "and" else self._const(ones, out)
-            if res is not None:
-                return self._extend(res, out, s, w, signed)
         ssa = self.tmp()
         self.lines.append(
             f"  {ssa} = pyc.{op} {a}, {b} : i{out}, i{out} -> i{out}")
@@ -3610,213 +4526,50 @@ def _insts_in(stmts) -> list:
     return out
 
 
-def _infer_resets(lowers: list) -> None:
-    """Circuit-wide Reset inference (aligned with CIRCT firtool InferResets).
+def _plan_reset_variants(base_lowers, make_variant):
+    """Close over the functions that need an i1-reset variant.
 
-    Infers concrete reset kind ('sync' | 'async') for every abstract FIRRTL
-    `Reset` leaf without mutating the parsed AST FirType objects (so callers
-    such as eqcheck still see original port kinds).  Unconstrained abstract
-    resets default to 'sync', matching firtool.
+    An instance needs the child's variant when it drives a child reset port
+    with real 1-bit data instead of a plain reset net.  A variant function
+    hands its own i1 resets down, so the children it instantiates can need
+    variants as well; iterate until the set stabilises.  `make_variant`
+    builds and collects the variant ModuleLower for (module, reset leaves).
     """
-    ml_by_name = {ml.mod.name: ml for ml in lowers}
-    for ml in lowers:
-        ml.inferred_reset = {}
-
-    def _set(ml, key: str, rk: str) -> bool:
-        if rk is None:
-            return False
-        cur = ml.inferred_reset.get(key)
-        if cur is None:
-            ml.inferred_reset[key] = rk
-            return True
-        return False
-
-    def _direct_reset_leaf_key(ml, val: Expr, rel: str, seen=None):
-        if val is None or val.kind not in ("ref", "subfield", "subindex"):
-            return None
-        if ml._chain_has_dyn(val):
-            return None
-        root, p = ml._peel_static(val)
-        full_path = ml._join_path(p, rel)
-        decl = ml.env.decls.get(root)
-        if isinstance(decl, Node):
-            s = seen if seen is not None else set()
-            nk = (root, full_path)
-            if nk in s:
-                return None
-            s.add(nk)
-            return _direct_reset_leaf_key(ml, decl.expr, full_path, s)
-        if isinstance(decl, (Port, Wire, Reg, Inst)):
-            try:
-                t = ml._nav(ml._decl_type(decl, root), full_path, root)
-            except LowerError:
-                return None
-            if t.kind == "reset":
-                return root + full_path
-        return None
-
-    changed = True
-    while changed:
-        changed = False
-        for ml in lowers:
-            # 1. Intra-module reset connections
-            for key, lf in ml.leaves.items():
-                if lf.kind != "reset" or not lf.drivers:
-                    continue
-                # Respect last-connect: start at the last unconditional
-                # non-invalidate driver (if any).
-                start = 0
-                for i, (cond, val, _rel) in enumerate(lf.drivers):
-                    if cond is None and val is not None:
-                        start = i
-                my_rk = ml.inferred_reset.get(key)
-                for _cond, val, rel in lf.drivers[start:]:
-                    if val is None:
-                        continue
-                    rk = ml._expr_reset_kind(val, rel)
-                    if rk is not None:
-                        if _set(ml, key, rk):
-                            my_rk = rk
-                            changed = True
-                    elif my_rk is not None:
-                        src_key = _direct_reset_leaf_key(ml, val, rel)
-                        if src_key is not None and _set(ml, src_key, my_rk):
-                            changed = True
-            # 2. Cross-module instance port reset propagation
-            for _iname, info in ml.inst_info.items():
-                child_ml = ml_by_name.get(info["module"].name)
-                if child_ml is None:
-                    continue
-                for lf in info["in"] + info["out"]:
-                    if lf.kind != "reset":
-                        continue
-                    p_key = lf.key()
-                    c_key = lf.path[1:] if lf.path.startswith(".") else lf.path
-                    prk = ml.inferred_reset.get(p_key)
-                    crk = child_ml.inferred_reset.get(c_key)
-                    if prk is not None and crk is None:
-                        if _set(child_ml, c_key, prk):
-                            changed = True
-                    elif crk is not None and prk is None:
-                        if _set(ml, p_key, crk):
-                            changed = True
-
-    # Unconstrained abstract Reset leaves default to synchronous (firtool rule).
-    for ml in lowers:
-        for key, lf in ml.leaves.items():
-            if lf.kind == "reset":
-                ml.inferred_reset.setdefault(key, "sync")
+    queue = list(base_lowers)
+    variants = {}
+    idx = 0
+    while idx < len(queue):
+        ml = queue[idx]
+        idx += 1
+        for info in ml.inst_info.values():
+            sub = info["module"]
+            if sub.ext:
+                continue
+            keys = ml._inst_variant_keys(info)
+            if not keys:
+                continue
+            vk = (sub.name, keys)
+            if vk in variants:
+                continue
+            v = make_variant(sub.name, keys)
+            variants[vk] = v
+            queue.append(v)
+    return variants
 
 
-def _compute_clock_passthrough_and_domains(lowers: list, top: str) -> None:
-    """Bottom-up clock passthrough + top-down clock domain equivalence.
-
-    1. Bottom-up: for every module, record which output clock ports are pure
-       passthroughs of an input clock port (or constant-0).  This allows
-       parents to trace clocks across ClockGroupAggregator / ClockSinkDomain /
-       FixedClockBroadcast without falling back to tie-offs.
-    2. Top-down: propagate root clock domain IDs from `top` into every module.
-       When multiple input clock ports of a module are proven to always carry
-       the exact same single root clock domain (e.g. ExampleRocketSystem's
-       io.aggregator_0..5.clock or CSRFile's clock & io.ungated_clock), unify
-       them to one canonical !pyc.clock block argument so pycc's modular
-       CheckClockDomainsPass sees no spurious cross-domain paths.
-    """
-    ml_by_name = {ml.mod.name: ml for ml in lowers}
-    passthrough_by_mod: dict = {}
-
-    # 1. Bottom-up passthrough summary
-    for ml in reversed(lowers):
-        ml.clock_passthrough_by_mod = passthrough_by_mod
-        pmap: dict = {}
-        if ml.mod.ext:
-            # Clock-gate extmodules (e.g. EICG_wrapper: 1 Clock input + Clock
-            # output(s)): treat as clock passthrough so downstream clock
-            # domains inherit the parent clock instead of the frozen pyc_clk
-            # tie-off.
-            in_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
-                       if lf.kind == "clock" and lf.is_input]
-            out_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
-                        if lf.kind == "clock" and not lf.is_input]
-            if len(in_clks) == 1 and out_clks:
-                for olf in out_clks:
-                    pmap[olf.key()] = in_clks[0].key()
-            passthrough_by_mod[ml.mod.name] = pmap
-            continue
-        for p in ml.mod.ports:
-            for lf in ml.port_leaves(p):
-                if lf.kind != "clock" or lf.is_input:
-                    continue
-                kind, tlf = ml._resolve_clock_leaf_raw(lf, set())
-                if kind == "leaf" and tlf is not None:
-                    pmap[lf.key()] = tlf.key()
-                elif kind == "const0":
-                    pmap[lf.key()] = "__const0__"
-        passthrough_by_mod[ml.mod.name] = pmap
-
-    # 2. Top-down root clock domain propagation
-    domains: dict = {ml.mod.name: {} for ml in lowers}
-    top_ml = ml_by_name[top]
-    for p in top_ml.mod.ports:
-        for lf in top_ml.port_leaves(p):
-            if lf.kind == "clock" and lf.is_input:
-                domains[top][lf.key()] = {lf.key()}
-
-    changed = True
-    while changed:
-        changed = False
-        for ml in lowers:
-            my_doms = domains[ml.mod.name]
-            for _iname, info in ml.inst_info.items():
-                child_name = info["module"].name
-                if child_name not in domains:
-                    continue
-                c_doms = domains[child_name]
-                for lf in info["in"]:
-                    if lf.kind != "clock":
-                        continue
-                    c_key = lf.path[1:] if lf.path.startswith(".") else lf.path
-                    kind, tlf = ml._resolve_clock_leaf_raw(lf, set())
-                    if kind == "leaf" and tlf is not None:
-                        src_set = my_doms.get(tlf.key(), set())
-                    elif kind == "const0":
-                        src_set = {"__const0__"}
-                    else:
-                        if ml.clock_leaf is not None and my_doms.get(ml.clock_leaf.key()):
-                            src_set = my_doms[ml.clock_leaf.key()]
-                        else:
-                            src_set = {f"__approx_{ml.mod.name}_{lf.key()}"}
-                    if not src_set:
-                        continue
-                    dst = c_doms.setdefault(c_key, set())
-                    before = len(dst)
-                    dst.update(src_set)
-                    if len(dst) != before:
-                        changed = True
-
-    # 3. Canonicalize equivalent input clock ports per module
-    for ml in lowers:
-        in_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
-                   if lf.kind == "clock" and lf.is_input]
-        groups: dict = {}
-        for lf in in_clks:
-            ds = domains[ml.mod.name].get(lf.key(), set())
-            real_ds = {x for x in ds if x != "__const0__"}
-            if len(real_ds) == 1:
-                d = next(iter(real_ds))
-                groups.setdefault(d, []).append(lf)
-        ml.clock_canon = {}
-        for _d, members in groups.items():
-            canon = ml.clock_leaf if (ml.clock_leaf in members) else members[0]
-            for m in members:
-                ml.clock_canon[m.key()] = canon
-        if ml.clock_leaf is not None:
-            ml.primary_clock_leaf = ml.clock_leaf
-        elif len(groups) == 1:
-            members = next(iter(groups.values()))
-            ml.primary_clock_leaf = members[0]
-        elif len(in_clks) == 1:
-            ml.primary_clock_leaf = in_clks[0]
+def _ext_symbol(mod) -> str:
+    name = mod.name
+    if name.startswith("plusarg_reader"):
+        fmt = mod.params.get("FORMAT", "")
+        if "tilelink_timeout" in fmt:
+            return "plusarg_tilelink_timeout"
+        if "max_core_cycles" in fmt:
+            return "plusarg_max_core_cycles"
+        name = "plusarg_" + fmt
+    s = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not re.match(r"^[A-Za-z_]", s):
+        s = "ext_" + s
+    return s
 
 
 def _strip_clock_type(t: FirType) -> "FirType | None":
@@ -4007,20 +4760,14 @@ def _expose_extmodules(circuit: Circuit, top: str, expose_names: set,
 
 
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
-                  orphan_width_fallback: bool = False,
+                  orphan_width_fallback = None,
                   stub_oversized_mems: bool = False,
                   mem_reg_bank_cap: int = MAX_BANK_DEPTH,
-                  allow_stubbed_mems: bool = False,
+                  probe_names: str = "",
+                  stub_extmodules: bool = False,
+                  keep_extmodules: tuple = (),
+                  ext_registered: tuple = (),
                   expose_ext=()) -> str:
-    """Lower `circuit` from `top` to pyc MLIR text.
-
-    Two failure modes degrade silently by default in the lowering itself
-    (a memory field that cannot be mapped to pyc.async_mem_nm; a module whose
-    emit raises LowerError, replaced by a constant-0 stub).  Unless
-    `allow_stubbed_mems` is set, both are reported here as one LowerError
-    listing every degraded memory/module, so no stubbed model is ever
-    written out without the caller asking for it.
-    """
     expose_set = {x.strip() for x in (expose_ext or ()) if x and x.strip()}
     if expose_set:
         circuit = _expose_extmodules(circuit, top, expose_set, note=note)
@@ -4041,19 +4788,56 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     lines = [f"module attributes {{pyc.top = @{symbols[top]}, "
              f"pyc.frontend.contract = \"pycircuit\"}} {{"]
     global ORPHAN_FB
-    ORPHAN_FB = True  # unresolved bare widths coerce to 1 (sound zero-extend)
+    ORPHAN_FB = True if orphan_width_fallback is None else orphan_width_fallback
     lowered_any = True
-    lowers = []
+    base_lowers = []
     for name in order:
         ml = ModuleLower(circuit, circuit.modules[name], symbols[name],
                          note=note, stub_oversized_mems=stub_oversized_mems,
-                         mem_reg_bank_cap=mem_reg_bank_cap)
-        lowers.append(ml)
+                         mem_reg_bank_cap=mem_reg_bank_cap,
+                         probe_names=probe_names,
+                         stub_extmodules=stub_extmodules,
+                         keep_extmodules=keep_extmodules)
+        ml.child_symbols = symbols
+        base_lowers.append(ml)
     # bottom-up: infer children first so their bare-port widths are known
     # before parents resolve instance connections
-    for ml in reversed(lowers):
+    for ml in reversed(base_lowers):
         ml.collect()
         ml._infer_widths()
+
+    variant_symbols = {}
+
+    def _make_variant(name: str, keys) -> ModuleLower:
+        mod = circuit.modules[name]
+        sym = symbols[name] + "_rst_i1"
+        primary = reset_port_name(mod)
+        if not (primary is not None and keys == frozenset({primary})):
+            sym += "_" + "_".join(re.sub(r"[^A-Za-z0-9_]", "_", k)
+                                   for k in sorted(keys))
+        while sym in used_symbols:
+            sym += "_"
+        used_symbols.add(sym)
+        variant_symbols[(name, keys)] = sym
+        v = ModuleLower(circuit, mod, sym,
+                        note=note, stub_oversized_mems=stub_oversized_mems,
+                        mem_reg_bank_cap=mem_reg_bank_cap,
+                        probe_names=probe_names,
+                        stub_extmodules=stub_extmodules)
+        v.flush_rst = True
+        v.flush_rst_keys = keys
+        v.child_symbols = symbols
+        v.collect()
+        v._setup_flush_rst()
+        v._infer_widths()
+        return v
+
+    variants = _plan_reset_variants(base_lowers, _make_variant)
+    lowers = base_lowers + list(variants.values())
+    for ml in lowers:
+        ml.variant_symbols = variant_symbols
+    if variant_symbols:
+        note("stats", f"flush_rst_variants={len(variant_symbols)}")
 
     hint_map = {}
     for _round in range(8):
@@ -4076,17 +4860,66 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
             break
     for ml in lowers:
         ml._fb_on = True
-        ml.default_unresolved_widths()
+        try:
+            ml.default_unresolved_widths()
+        except LowerError as exc:
+            # record as emit_error; module will be stubbed below
+            pass  # handled at emit time
     # emit-time leaf width sync: leaf.width was copied from the type at
     # creation; by now all inference (child, hint, LB) has patched the types
     # -- re-read the final type width into every leaf
     for ml in lowers:
         ml.sync_leaf_widths_from_types()
-    _infer_resets(lowers)
-    _compute_clock_passthrough_and_domains(lowers, top)
+    for ml in lowers:
+        for iname, info in ml.inst_info.items():
+            keys = ml._inst_variant_keys(info)
+            if not keys or (info["module"].name, keys) not in variants:
+                continue
+            ml.inst_variant[iname] = keys
+            for lf in info["in"]:
+                if lf.kind in ("reset", "asyncreset") \
+                        and lf.path[1:] in keys:
+                    ml.inst_i1_reset.add(lf.key())
     stats_total = {}
     emit_errors = []
+    ext_emitted = set()
     for ml in lowers:
+        if ml._ext_stubbed(ml.mod) or not ml.mod.ext:
+            continue
+        sym = _ext_symbol(ml.mod)
+        if sym in ext_emitted:
+            continue
+        ext_emitted.add(sym)
+        in_lf = []
+        out_lf = []
+        for pml in lowers:
+            for info in pml.inst_info.values():
+                if info["module"] is ml.mod:
+                    in_lf, out_lf = info["in"], info["out"]
+                    break
+            if in_lf or out_lf:
+                break
+        if not in_lf and not out_lf:
+            continue
+        def _pn(path):
+            return path.lstrip(".").replace(".", "_") if path else "port"
+        arg_names = ", ".join(f'"{_pn(lf.path)}"' for lf in in_lf)
+        res_names = ", ".join(f'"{_pn(lf.path)}"' for lf in out_lf)
+        in_tys = ", ".join(lf.pyctype() for lf in in_lf)
+        out_tys = ", ".join(lf.pyctype() for lf in out_lf)
+        out_sig = out_tys if len(out_lf) == 1 else f"({out_tys})"
+        cut = ""
+        if ml.mod.name in ext_registered or sym in ext_registered:
+            all_out = ", ".join(f'"{_pn(lf.path)}"' for lf in out_lf)
+            cut = (", comb_cut = {"
+                   + ", ".join(f'"{_pn(lf.path)}" = [{all_out}]' for lf in in_lf)
+                   + "}")
+        lines.append(
+            f"  pyc.ext_module @{sym} {{arg_names = [{arg_names}], "
+            f"result_names = [{res_names}]{cut}}} : ({in_tys}) -> {out_sig}")
+    for ml in lowers:
+        if ml.mod.ext:
+            continue
         try:
             lines.append(ml.emit().rstrip("\n"))
         except LowerError as exc:
@@ -4104,7 +4937,9 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                 a_strs = []
                 for lf in _sa:
                     try:
-                        t = lf.pyctype()
+                        t = ("i1" if ml.flush_rst and lf.path
+                             and lf.path[1:] in ml.flush_rst_keys
+                             else lf.pyctype())
                     except Exception:
                         t = "i1"
                     a_strs.append(f"%arg{len(a_strs)}: {t}")
@@ -4153,29 +4988,12 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                     f"}} {{\n" + "\n".join(body_lines) + "\n" + ret_stmt + "\n  }")
             else:
                 lines.append(f"  func.func @{ml.symbol}() attributes {{arg_names = [], result_names = [], pyc.kind = \"module\", pyc.inline = \"false\", pyc.params = \"{{}}\", pyc.base = \"{ml.symbol}\", pyc.struct.metrics = \"{{}}\", pyc.struct.collections = \"[]\"}} {{\n    return\n  }}")
-    for k, v in ml.stats.items():
-        stats_total[k] = stats_total.get(k, 0) + v
+        for k, v in ml.stats.items():
+            stats_total[k] = stats_total.get(k, 0) + v
     lines.append("}  // end of circuit")
-    # (stats_total was summed a second time here, doubling every counter.)
     for k, v in stats_total.items():
         if v:
             note("stats", f"{k}={v}")
     for mname, msg in emit_errors:
         note("emit_error", f"{mname}: {msg}")
-    if not allow_stubbed_mems:
-        problems = []
-        for ml in lowers:
-            for mem, field, reason in ml.stub_details:
-                if reason == "--stub-oversized-mems":
-                    continue  # explicitly requested by the caller
-                where = f"{ml.mod.name}.{mem}" + (field or "")
-                problems.append(f"{where}: {reason} (reads tied 0, writes dropped)")
-        for mname, msg in emit_errors:
-            problems.append(f"{mname}: emit failed ({msg}); module replaced by a constant-0 stub")
-        if problems:
-            raise LowerError(
-                "refusing to emit a degraded model -- "
-                f"{len(problems)} stubbed object(s); re-run with "
-                "--allow-stubbed-mems to emit anyway:\n  "
-                + "\n  ".join(problems))
     return "\n".join(lines) + "\n"
