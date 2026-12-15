@@ -65,12 +65,19 @@ def cmd_emit(args: argparse.Namespace) -> int:
     def _work() -> str:
         # Whole emit flow (parse + lowering) runs on the big-stack thread.
         circuit = parse_fir_file(args.fir)
+        expose_ext = []
+        for item in (args.expose_ext or []):
+            for tok in item.split(","):
+                tok = tok.strip()
+                if tok:
+                    expose_ext.append(tok)
         if args.module:
             return lower_circuit(circuit, args.module, note=_note,
                                  orphan_width_fallback=args.orphan_fallback,
                                  stub_oversized_mems=args.stub_oversized_mems,
                                  mem_reg_bank_cap=args.mem_reg_bank_cap,
-                                 allow_stubbed_mems=args.allow_stubbed_mems)
+                                 allow_stubbed_mems=args.allow_stubbed_mems,
+                                 expose_ext=expose_ext)
         top = args.top or circuit.name
         if top not in circuit.modules:
             raise _TopNotFound(top)
@@ -78,7 +85,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
                              orphan_width_fallback=args.orphan_fallback,
                              stub_oversized_mems=args.stub_oversized_mems,
                              mem_reg_bank_cap=args.mem_reg_bank_cap,
-                             allow_stubbed_mems=args.allow_stubbed_mems)
+                             allow_stubbed_mems=args.allow_stubbed_mems,
+                             expose_ext=expose_ext)
 
     try:
         text = run_with_big_stack(_work)
@@ -129,9 +137,15 @@ def main(argv=None) -> int:
                         "failed to emit; those are replaced by constant-0 "
                         "stubs. Default: refuse and exit 1, so a degraded "
                         "model is never written silently")
-    p.add_argument("--mem-reg-bank-cap", type=int, default=1024,
-                   help="depth (entries) below which memories become "
-                        "register banks; deeper ones become pyc.async_mem_nm")
+    from .lower import MAX_BANK_DEPTH
+    p.add_argument("--mem-reg-bank-cap", type=int, default=MAX_BANK_DEPTH,
+                   help=f"depth (entries) below which memories become "
+                        f"register banks; deeper ones become pyc.async_mem_nm "
+                        f"(default {MAX_BANK_DEPTH})")
+    p.add_argument("--expose-ext", action="append", default=[],
+                   help="extmodule name or defname (repeatable or comma-separated) "
+                        "whose non-clock ports are lifted to top-level ports "
+                        "(e.g. --expose-ext SimDTM)")
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("check", help="cycle-accurate equivalence check: "

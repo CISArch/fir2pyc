@@ -51,6 +51,7 @@ Emission contract: fir2pyc/docs/pyc_emit_contract.md (pyCircuit-dev, pyc4.0).
 
 from __future__ import annotations
 
+import copy
 import re
 from collections import OrderedDict
 
@@ -66,7 +67,7 @@ class LowerError(Exception):
 
 MAX_WIDTH = 16384         # sanity cap (dshl widths can legitimately exceed 4k)
 ORPHAN_FB = False         # module-level orphan width fallback flag
-MAX_BANK_DEPTH = 1024     # register-bank memory limit; beyond -> async_mem_nm
+MAX_BANK_DEPTH = 128      # register-bank memory limit; beyond -> async_mem_nm
 
 
 class _RealMemCycle(Exception):
@@ -1892,6 +1893,8 @@ class ModuleLower:
             if info["module"].ext:
                 self.stats["extmod_inst"] += 1
                 for lf in outs:
+                    if lf.is_clockish:
+                        continue  # clock outputs resolve via _clockish_value
                     dflt = info["module"].params.get("DEFAULT", "0")
                     try:
                         v = int(dflt)
@@ -3726,6 +3729,20 @@ def _compute_clock_passthrough_and_domains(lowers: list, top: str) -> None:
     for ml in reversed(lowers):
         ml.clock_passthrough_by_mod = passthrough_by_mod
         pmap: dict = {}
+        if ml.mod.ext:
+            # Clock-gate extmodules (e.g. EICG_wrapper: 1 Clock input + Clock
+            # output(s)): treat as clock passthrough so downstream clock
+            # domains inherit the parent clock instead of the frozen pyc_clk
+            # tie-off.
+            in_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
+                       if lf.kind == "clock" and lf.is_input]
+            out_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
+                        if lf.kind == "clock" and not lf.is_input]
+            if len(in_clks) == 1 and out_clks:
+                for olf in out_clks:
+                    pmap[olf.key()] = in_clks[0].key()
+            passthrough_by_mod[ml.mod.name] = pmap
+            continue
         for p in ml.mod.ports:
             for lf in ml.port_leaves(p):
                 if lf.kind != "clock" or lf.is_input:
@@ -3802,11 +3819,199 @@ def _compute_clock_passthrough_and_domains(lowers: list, top: str) -> None:
             ml.primary_clock_leaf = in_clks[0]
 
 
+def _strip_clock_type(t: FirType) -> "FirType | None":
+    if t.kind == "clock":
+        return None
+    if t.kind == "bundle":
+        kept = []
+        for n, fl, ft in t.fields:
+            st = _strip_clock_type(ft)
+            if st is not None:
+                kept.append((n, fl, st))
+        if t.fields and not kept:
+            return None
+        return FirType(kind="bundle", fields=kept)
+    if t.kind == "vector":
+        se = _strip_clock_type(t.elem)
+        if se is None:
+            return None
+        return FirType(kind="vector", elem=se, size=t.size)
+    return copy.deepcopy(t)
+
+
+def _static_ref_path(e: Expr):
+    """If `e` is a static ref/subfield/subindex chain, return (root, path)."""
+    parts = []
+    cur = e
+    while cur is not None:
+        if cur.kind == "ref":
+            parts.reverse()
+            return cur.name, "".join(parts)
+        if cur.kind == "subfield":
+            parts.append("." + cur.name)
+            cur = cur.base
+        elif cur.kind == "subindex":
+            parts.append(f"[{cur.idx}]")
+            cur = cur.base
+        else:
+            return None, None
+    return None, None
+
+
+def _build_path_expr(root: str, lpath: str) -> Expr:
+    e = Expr(kind="ref", name=root)
+    for fname, idx in re.findall(r"\.([A-Za-z0-9_$]+)|\[(\d+)\]", lpath):
+        if fname:
+            e = Expr(kind="subfield", base=e, name=fname)
+        else:
+            e = Expr(kind="subindex", base=e, idx=int(idx))
+    return e
+
+
+def _expose_extmodules(circuit: Circuit, top: str, expose_names: set,
+                       note=lambda k, d: None) -> Circuit:
+    """Lift matching extmodule instances to top-level ports (AST transform).
+
+    For each reachable module M that instantiates an extmodule matching
+    `expose_names` (by module name or defname):
+      - Remove the extmodule `Inst` and any connects to its stripped Clock
+        ports;
+      - Add an `output <inst_name> : <flipped_bundle>` port on M so every
+        existing `<inst_name>.<port>` reference in M stays valid unchanged
+        (extmodule inputs become M outputs; extmodule outputs become M inputs);
+      - Propagate lifted ports recursively up to `top` so the testbench can
+        directly drive/observe the external bridge (e.g. SimDTM) without
+        editing the FIRRTL file.
+    """
+    if not expose_names:
+        return circuit
+    order = reachable_modules(circuit, top)
+    new_mods = dict(circuit.modules)
+    lifted_by_mod: dict = {}  # mod_name -> [(port_name, FirType)]
+
+    def _matches(ext_mod: Module) -> bool:
+        if not ext_mod.ext:
+            return False
+        return (ext_mod.name in expose_names
+                or getattr(ext_mod, "defname", "") in expose_names)
+
+    def _filter_stmts(stmts, drop_insts: set, drop_clk_refs: set) -> list:
+        out = []
+        for s in stmts:
+            if isinstance(s, Inst) and s.name in drop_insts:
+                continue
+            if isinstance(s, Connect):
+                lr, lp = _static_ref_path(s.lhs)
+                rr, rp = _static_ref_path(s.rhs)
+                if (lr, lp) in drop_clk_refs or (rr, rp) in drop_clk_refs:
+                    continue
+            elif isinstance(s, Invalidate):
+                er, ep = _static_ref_path(s.expr)
+                if (er, ep) in drop_clk_refs:
+                    continue
+            elif isinstance(s, When):
+                ns = When(
+                    cond=s.cond,
+                    then=_filter_stmts(s.then, drop_insts, drop_clk_refs),
+                    els=(_filter_stmts(s.els, drop_insts, drop_clk_refs)
+                         if s.els is not None else None),
+                    loc=s.loc,
+                )
+                out.append(ns)
+                continue
+            out.append(s)
+        return out
+
+    # Bottom-up so lifted ports from child modules propagate cleanly to parents.
+    for mname in reversed(order):
+        mod = new_mods[mname]
+        if mod.ext:
+            continue
+        insts = _insts_in(mod.body)
+        direct_lifted = []   # [(iname, ext_mod)]
+        child_lifted = []    # [(inst, [(child_pname, child_ptype)])]
+        # collect (instance_name, module_name) pairs incl. those nested in when
+        inst_pairs = []
+        stack = list(mod.body)
+        while stack:
+            st = stack.pop()
+            if isinstance(st, Inst):
+                inst_pairs.append((st.name, st.module))
+            elif isinstance(st, When):
+                stack.extend(st.then)
+                if st.els:
+                    stack.extend(st.els)
+
+        for iname, imod in inst_pairs:
+            cmod = new_mods.get(imod)
+            if cmod is None:
+                continue
+            if _matches(cmod):
+                direct_lifted.append((iname, cmod))
+            elif imod in lifted_by_mod:
+                child_lifted.append((iname, lifted_by_mod[imod]))
+        if not direct_lifted and not child_lifted:
+            continue
+
+        mcopy = copy.copy(mod)
+        mcopy.ports = list(mod.ports)
+        mcopy.body = list(mod.body)
+        used_names = {p.name for p in mcopy.ports}
+        drop_insts: set = set()
+        drop_clk_refs: set = set()
+        my_lifted = []
+
+        for iname, ext_mod in direct_lifted:
+            fields = []
+            for p in ext_mod.ports:
+                for lpath, lt, _fl in p.type.leaves():
+                    if lt.kind == "clock":
+                        drop_clk_refs.add((iname, f".{p.name}{lpath}"))
+                st = _strip_clock_type(p.type)
+                if st is not None:
+                    fields.append((p.name, p.direction == "output", st))
+            ltype = FirType(kind="bundle", fields=fields)
+            drop_insts.add(iname)
+            mcopy.ports.append(Port(direction="output", name=iname, type=ltype))
+            used_names.add(iname)
+            my_lifted.append((iname, ltype))
+            note("expose_ext", f"{mname}.{iname} ({ext_mod.name}) lifted to ports")
+
+        if drop_insts or drop_clk_refs:
+            mcopy.body = _filter_stmts(mcopy.body, drop_insts, drop_clk_refs)
+
+        for cname, clist in child_lifted:
+            for cpname, cptype in clist:
+                base = f"{cname}_{cpname}"
+                pname = base
+                k = 2
+                while pname in used_names:
+                    pname = f"{base}_{k}"
+                    k += 1
+                used_names.add(pname)
+                ptype_copy = copy.deepcopy(cptype)
+                mcopy.ports.append(Port(direction="output", name=pname, type=ptype_copy))
+                for lpath, _lt, flipped in ptype_copy.leaves():
+                    pexpr = _build_path_expr(pname, lpath)
+                    cexpr = _build_path_expr(cname, f".{cpname}{lpath}")
+                    if flipped:
+                        mcopy.body.append(Connect(lhs=cexpr, rhs=pexpr))
+                    else:
+                        mcopy.body.append(Connect(lhs=pexpr, rhs=cexpr))
+                my_lifted.append((pname, ptype_copy))
+
+        new_mods[mname] = mcopy
+        lifted_by_mod[mname] = my_lifted
+
+    return Circuit(name=circuit.name, modules=new_mods)
+
+
 def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
                   orphan_width_fallback: bool = False,
                   stub_oversized_mems: bool = False,
                   mem_reg_bank_cap: int = MAX_BANK_DEPTH,
-                  allow_stubbed_mems: bool = False) -> str:
+                  allow_stubbed_mems: bool = False,
+                  expose_ext=()) -> str:
     """Lower `circuit` from `top` to pyc MLIR text.
 
     Two failure modes degrade silently by default in the lowering itself
@@ -3816,6 +4021,9 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     listing every degraded memory/module, so no stubbed model is ever
     written out without the caller asking for it.
     """
+    expose_set = {x.strip() for x in (expose_ext or ()) if x and x.strip()}
+    if expose_set:
+        circuit = _expose_extmodules(circuit, top, expose_set, note=note)
     order = reachable_modules(circuit, top)
     used_symbols = set()
     symbols = {}
