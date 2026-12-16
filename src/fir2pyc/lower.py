@@ -681,63 +681,6 @@ class ModuleLower:
         if c is None:
             return extra
         return Expr(kind="prim", op="and", args=[c, extra])
-    @staticmethod
-    def _next_is_const0(lf: Leaf) -> bool:
-        """Every driver of the leaf feeds literal 0 -- no driver at all, or
-        `invalidate` (val None, lowered to 0), or a zero literal."""
-        return all(v is None or (v.kind == "lit" and v.value == 0)
-                   for _c, v, _rel in lf.drivers)
-    def _real_mem_addr(self, addr: str, abits: int, st: dict) -> str:
-        """Word index -> byte address for one async_mem_nm field.
-
-        pyc.async_mem_nm indexes BYTES (rdata is assembled little-endian from
-        the bytes at raddr; waddr is a byte address), and `depth` is emitted
-        in bytes too, so a word index must be scaled by the field's byte
-        stride: byte_addr = word_addr << log2(nb2).  Zero-extending alone is
-        only right for 1-byte fields (nb2 == 1, e.g. AXI4RAM.mem UInt<8>);
-        for a UInt<16> it makes word k alias the upper half of word k/2.
-        """
-        shift = (st["nb2"] - 1).bit_length()
-        if shift == 0:
-            return self._extend(addr, abits, False, st["abw"], False)[0]
-        wide, _w, _s = self._extend(addr, abits, False, st["abw"], False)
-        out = self.tmp()
-        self.lines.append(
-            f"  {out} = pyc.shli {wide} {{amount = {shift}}} : i{st['abw']}")
-        return out
-
-    def _real_mem_write_port(self, info: dict, field: str, pi: dict) -> tuple:
-        """(wvalid, waddr, wdata, wstrb) for ONE write mport of `field`.
-
-        Every connect of this mport on this field is folded into this single
-        port by connect priority (LAST connect wins), so one mport is always
-        exactly one write port of the op.
-        """
-        st = info["fields"][field]
-        pad, nb2 = st["pad"], st["nb2"]
-        abits = idx_width(info["depth"])
-        wv = None
-        for c, path, _v, _r in pi["writes"]:
-            if path != field:
-                continue
-            cv = self._const(1, 1) if c is None else self._resolve_cond(c)
-            wv = cv if wv is None else self._or1(wv, cv)
-        if wv is None:
-            wv = self._const(0, 1)
-        wd = self._memport_data(pi, field, pad)
-        addr, _aw, _as = self._resolve_value(pi["decl"].index, abits, False)
-        wa = self._real_mem_addr(addr, abits, st)
-        if nb2 == 1:
-            ws = wv
-        else:
-            # wvalid (1 bit) -> a full-width write strobe: every byte of the
-            # field is written when the port is enabled.  This must be a
-            # sign-extend (replicates the bit: 1 -> 11..1), NOT a zero-extend
-            # ANDed with all-ones (zext(1) = 00..01, and the AND leaves only
-            # bit 0 set, so only the low byte of a multi-byte field is ever
-            # written and the upper bytes read back as 0).
-            ws, _xw, _xs = self._extend(wv, 1, True, nb2, True)
-        return (wv, wa, wd, ws)
     def _resolve_clock_expr_raw(self, val: Expr, rel: str, seen: set) -> tuple:
         if val is None:
             return ("const0", None)
@@ -802,93 +745,6 @@ class ModuleLower:
                     return ("approx", None)
                 return self._resolve_clock_leaf_raw(parent_in_lf, seen)
         return ("approx", None)
-    def _expr_reset_kind(self, e: Expr, rel: str = "", _seen=None) -> "str | None":
-        """Infer concrete reset kind ('sync' | 'async' | None) for an expr."""
-        if e is None:
-            return None
-        k = e.kind
-        if k == "lit":
-            return "sync"
-        if k == "prim":
-            if e.op == "asAsyncReset":
-                return "async"
-            if e.op in ("asUInt", "asSInt"):
-                return "sync"
-            if e.op == "mux":
-                ka = self._expr_reset_kind(e.args[1], rel, _seen)
-                kb = self._expr_reset_kind(e.args[2], rel, _seen)
-                if "async" in (ka, kb):
-                    return "async"
-                if "sync" in (ka, kb):
-                    return "sync"
-                return None
-            if e.op == "validif":
-                return self._expr_reset_kind(e.args[1], rel, _seen)
-            return "sync"
-        if k in ("ref", "subfield", "subindex"):
-            if self._chain_has_dyn(e):
-                try:
-                    t = expr_type(e, self.env)
-                    if t.kind == "asyncreset":
-                        return "async"
-                    if t.kind in ("uint", "sint"):
-                        return "sync"
-                except LowerError:
-                    pass
-                return None
-            root, p = self._peel_static(e)
-            full_path = self._join_path(p, rel)
-            decl = self.env.decls.get(root)
-            if isinstance(decl, Node):
-                seen = _seen if _seen is not None else set()
-                nk = ("node", root, full_path)
-                if nk in seen:
-                    return None
-                seen.add(nk)
-                return self._expr_reset_kind(decl.expr, full_path, seen)
-            if isinstance(decl, (Port, Wire, Reg, Inst)):
-                try:
-                    t = self._nav(self._decl_type(decl, root), full_path, root)
-                except LowerError:
-                    return None
-                if t.kind == "asyncreset":
-                    return "async"
-                if t.kind in ("uint", "sint"):
-                    return "sync"
-                if t.kind == "reset":
-                    return self.inferred_reset.get(root + full_path)
-                return None
-            return "sync"
-        if k == "subaccess":
-            try:
-                t = expr_type(e, self.env)
-                if t.kind == "asyncreset":
-                    return "async"
-                if t.kind in ("uint", "sint"):
-                    return "sync"
-            except LowerError:
-                pass
-            return None
-        return None
-
-    def _resolve_reg_reset(self, r: Reg) -> str:
-        """Resolve a regreset's reset expression to an i1 SSA value.
-
-        Synchronous resets (UInt<1> and InferResets-sync Reset) lower exactly
-        with zero approximation; AsyncReset / asAsyncReset(...) lowers to its
-        real i1 signal with an explicit [approx_reset] note (pyc_reg is sync).
-        """
-        rk = self._expr_reset_kind(r.reset, "")
-        if rk == "async":
-            self.stats["approx_reset"] += 1
-            self.note("approx_reset",
-                      f"{self.mod.name}.{r.name}: async reset {r.reset} "
-                      f"lowered synchronously")
-        ssa, rw, rs = self._resolve_value(r.reset, 1, False)
-        ssa, _, _ = self._extend(ssa, rw, rs, 1, False)
-        return ssa
-
-
     # ---------------- pass A: collect ----------------
     def collect(self) -> None:
         for p in self.mod.ports:
@@ -2161,43 +2017,12 @@ class ModuleLower:
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
 
-    @staticmethod
-    def _next_is_const0(lf: Leaf) -> bool:
-        """Every driver of the leaf feeds literal 0 -- no driver at all, or
-        `invalidate` (val None, lowered to 0), or a zero literal."""
-        return all(v is None or (v.kind == "lit" and v.value == 0)
-                   for _c, v, _rel in lf.drivers)
-
-    def _bare_const0(self, lf: Leaf, ssa: str) -> bool:
-        """`ssa` is constant 0 of the leaf's width, for a bare reg."""
-        return (self.reg_info[lf.root].reset is None
-                and self._const0_ssa(ssa, lf.width))
-
     def _const_of(self, ssa, depth: int = 8):
         """(value, width) of `ssa` after following wire hops, else None."""
         while ssa is not None and ssa not in self.const_val and depth > 0:
             ssa = self.wire_val.get(ssa)
             depth -= 1
         return self.const_val.get(ssa)
-
-    def _rst_const(self, lf: Leaf, key):
-        """A regreset whose next value and init are the same constant C and
-        whose enable is constant 1: `q <= reset ? C : C` loads C on every
-        clock edge, so q IS C from the first edge on (synthesis folds it
-        too; only the power-up cycle could differ, and a 2-state simulator
-        powers up at 0 like the golden flop does).  A conditional-only reg
-        whose enable is not constant 1 holds its power-up value in between
-        and is NOT folded.  Returns (value, width) or None."""
-        if self.reg_info[lf.root].reset is None:
-            return None
-        if key in self.reg_en_wire:
-            if self._const_of(self.reg_cond_en_val.get(key)) != (1, 1):
-                return None
-        elif not lf.drivers:                       # no driver: en = 0, holds
-            return None
-        cv = self._const_of(self.reg_next_val.get(key))
-        iv = self._const_of(self.reg_init_ssa.get(key))
-        return cv if cv is not None and cv == iv and cv[1] == lf.width else None
 
     def _const0_ssa(self, ssa, width: int, depth: int = 8) -> bool:
         """`ssa` denotes constant 0 of `width`, directly or through a short
@@ -2207,36 +2032,6 @@ class ModuleLower:
             ssa = self.wire_val.get(ssa)
             depth -= 1
         return self.const_val.get(ssa) == (0, width)
-
-    def _fold_reg(self, key, csa: str) -> None:
-        """Replace an already-emitted reg (bare or regreset) by the constant
-        SSA `csa`: drop its pyc.reg / next / enable lines and rewrite every
-        reference to Q.
-        Constants are hoisted to the block top (dominance holds) and every
-        other op is emitted once and referenced by name, so the rewrite is
-        complete; later references resolve through reg_ssa."""
-        q, nw = self.reg_ssa[key], self.reg_next_wire.pop(key)
-        en = self.reg_en_wire.pop(key, None)
-        self.reg_init_ssa.pop(key, None)
-        self.reg_en_val.pop(key, None)
-        self.reg_cond_en_val.pop(key, None)
-        drop = [f"  {q} = pyc.reg ", f"  {nw} = pyc.wire ",
-                f"  pyc.assign {nw}, "]
-        if en is not None:
-            drop += [f"  {en} = pyc.wire ", f"  pyc.assign {en}, "]
-        pat = re.compile(re.escape(q) + r"\b")
-        self.lines = [pat.sub(csa, ln) if q in ln else ln
-                      for ln in self.lines if not ln.startswith(tuple(drop))]
-        # memoised resolutions that returned Q itself are stale now: drop
-        # them so a later _resolve_value / node lookup re-resolves to csa
-        self.val_memo = {k: v for k, v in self.val_memo.items() if v[0] != q}
-        self.node_memo = {k: v for k, v in self.node_memo.items() if v[0] != q}
-        self.reg_ssa[key] = csa
-        for tbl in (self.wire_val, self.reg_next_val):
-            for k, v in tbl.items():
-                if v == q:
-                    tbl[k] = csa
-        self.stats["fold_dead_reg"] += 1
 
     def _reg_clock(self, r: Reg, root: str) -> str:
         kind, tlf = self._resolve_clock_expr_raw(r.clock, "", set())
@@ -2903,27 +2698,6 @@ class ModuleLower:
         addr, _w, _s = self._resolve_value(decl.index, abits, False)
         return en, addr
 
-    def _read_en_q(self, en: str, pinfo: dict) -> str:
-        """Delayed enable of a `read` mem port (emitted once per port).
-
-        firtool registers the port enable and leaves the read data undefined
-        while that register is low:
-          RW0_rdata = _RW0_ren_d0 & ~_RW0_rmode_d0 ? Memory[_RW0_raddr_d0] : 'x
-        Under the x-0 convention the 'x is a 0, so a port whose previous cycle
-        did not enable it has to read 0 as well. A mux tree over a held address
-        would instead replay the last addressed entry, an X-derived divergence
-        a cycle-exact SoC compare cannot absorb. _gate_read() applies it."""
-        q_en = pinfo.get("en_q")
-        if q_en is None:
-            nw, q_en = self.tmp(), self.tmp()
-            self.lines.append(f"  {nw} = pyc.wire : i1")
-            self.lines.append(
-                f"  {q_en} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
-                f"{self._const(1, 1)}, {nw}, {self._const(0, 1)} : i1")
-            self.lines.append(f"  pyc.assign {nw}, {en} : i1")
-            pinfo["en_q"] = q_en
-        return q_en
-
     def _gate_read(self, ssa: str, pinfo: dict, w: int) -> str:
         """Read data of a `read` port: 0 in the cycles that follow a disabled one."""
         q_en = pinfo.get("en_q")
@@ -2945,25 +2719,6 @@ class ModuleLower:
         if not vals:
             return self._const(0, w)
         ssa, _w, _s = self._fold_pairs(vals, w, False, base)
-        return ssa
-
-    def _memport_field_next(self, pinfo: dict, field: str, w: int, hit: str, old: str) -> str:
-        """Next value of one bank entry field under one write port.
-
-        A row-typed memory (e.g. a byte-masked SRAM: `UInt<8>[8]` rows written
-        with `when mask[i] : connect wport[i], data[i]`) updates a field ONLY
-        when that field's own connect condition holds: each conditional connect
-        becomes mux(connect cond & port hit, value, `old`), an unconditional one
-        mux(hit, value, `old`), and a field with no connect on the port is never
-        written by it.  (Folding the connects with the const-0 default used for
-        plain wires and gating the result with the port enable would clear every
-        unmasked field of the addressed entry; the pyc.async_mem_nm path already
-        derives its write strobes from the connect conditions.)
-        """
-        vals = [(c, v, r) for (c, path, v, r) in pinfo["writes"] if path == field]
-        if not vals:
-            return old
-        ssa, _w, _s = self._fold_pairs(vals, w, False, default=old, gate=hit)
         return ssa
 
     # ---- real memories (pyc.async_mem_nm) ----
@@ -3199,20 +2954,6 @@ class ModuleLower:
             ssa, _tw = self._trunc(ssa, st["pad"], lw)
         cache[decl.name] = ssa
         return ssa, lw, ls
-
-    def _real_mem_fail(self, info: dict, field: str, exc) -> None:
-        """A field that cannot be mapped: degrade to a stub (reported by
-        `lower_circuit` unless the caller allowed stubs)."""
-        st = info["fields"][field]
-        if st.get("failed"):
-            return
-        st["failed"] = True
-        self.stats["stubbed_mem"] = self.stats.get("stubbed_mem", 0) + 1
-        self.note("stubbed_mem",
-                  f"{self.mod.name}.{info['decl'].name}{field}: "
-                  f"async_mem_nm unsupported ({exc}); reads tied 0, "
-                  f"writes dropped")
-        self.stub_details.append((info["decl"].name, field, str(exc)))
 
     def _emit_real_mems(self) -> None:
         """Emit the async_mem_nm op of every real memory.  Called from
@@ -4017,22 +3758,6 @@ class ModuleLower:
                 acc = q if acc is None else self._emit_mux(hit, q, acc, lw)
             return acc, lw, ls
         raise LowerError(f"read of {decl.portkind} mem port {decl.name}")
-
-    def _bank_read_mux(self, banks: list, addr: str, depth: int, lw: int) -> str:
-        """Read mux of a register-bank memory.
-
-        The chain is rooted at constant 0, NOT at entry 0's register.  The
-        index is idx_width(depth) bits wide, which covers 0..2^abits-1, so
-        for a depth that is not a power of two (a 40-entry register file has
-        a 6-bit index) addresses depth..2^abits-1 match no entry.  Rooting the
-        chain at entry 0's register made those out-of-range reads return entry
-        0; the async_mem_nm mapping reads 0 for them, and so must this one.
-        """
-        acc = self._const(0, lw)
-        for i, (_nw, q) in enumerate(banks):
-            hit = self._addr_en_hit(addr, self._const(1, 1), i, depth)
-            acc = self._emit_mux(hit, q, acc, lw)
-        return acc
 
     # ---------------- primitives ----------------
     def _resolve_prim(self, e: Expr, w, signed, path: str = "") -> tuple:
