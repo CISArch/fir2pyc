@@ -140,3 +140,55 @@ def test_bundle_bulk_connect_descends_residual_path(tmp_path):
     # while io.y keeps its declared i4.
     assert args["iox"].endswith(": i16"), args
     assert args["ioy"].endswith(": i4"), args
+
+
+# ---------------------------------------------------------------------------
+# A widthless aggregate field stored through a memory port must take its
+# width from the write data, not default to 1.
+# ---------------------------------------------------------------------------
+
+BARE_MEM_PORT_FIR = """\
+FIRRTL version 3.3.0
+circuit T :
+  module Child :
+    input clock : Clock
+    input reset : UInt<1>
+    input req : { m : UInt[1] }
+    output resp : { m : UInt[1] }
+    cmem ram : { m : UInt[1] } [1]
+    wire idx : UInt<1>
+    idx <= UInt<1>(0)
+    infer mport w = ram[idx], clock
+    w.m <= req.m
+    infer mport r = ram[idx], clock
+    resp <= r
+
+  module Sink :
+    input clock : Clock
+    input reset : UInt<1>
+    input in : { m : UInt[1] }
+    output out : UInt<16>
+    out <= UInt<16>(0)
+
+  module T :
+    input clock : Clock
+    input reset : UInt<1>
+    input d : UInt<16>
+    output q : UInt<16>
+    inst c of Child
+    inst s of Sink
+    wire req : { m : UInt<16>[1] }
+    req.m[0] <= d
+    c.clock <= clock
+    c.reset <= reset
+    c.req <= req
+    s.clock <= clock
+    s.reset <= reset
+    s.in <= c.resp
+    q <= s.out
+"""
+
+
+def test_bare_memory_field_takes_write_data_width(tmp_path):
+    body = func_body(emit(tmp_path, BARE_MEM_PORT_FIR), "Child")
+    assert re.search(r"func\.func @Child\([^)]*\)\s*->\s*i16\b", body), body

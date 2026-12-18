@@ -916,7 +916,7 @@ class ModuleLower:
                 if isinstance(decl, Node):
                     stack.append(decl.expr)
                     continue
-                if not isinstance(decl, (Port, Wire, Reg)):
+                if not isinstance(decl, (Port, Wire, Reg, MemPort)):
                     return None  # inst roots: widths not ours to infer here
                 return (root, path)
             return None
@@ -1229,7 +1229,9 @@ class ModuleLower:
                     continue
                 try:
                     tv = expr_type(v, self.env)
-                except LowerError:
+                    if _r:
+                        tv = self._nav(tv, _r, str(v))
+                except (LowerError, KeyError):
                     continue
                 if tv is not None and tv.kind in ("uint", "sint") \
                         and tv.width and tv.width > 0:
@@ -1322,6 +1324,7 @@ class ModuleLower:
                     except LowerError:
                         declared = False
                 if not declared:
+                    w = None
                     for _c, v, _r in lf.drivers:
                         if v is None:
                             continue
@@ -1352,7 +1355,7 @@ class ModuleLower:
                         else:
                             cand = None
                         if cand is not None and cand > 0 \
-                                and (w is None or w < 1 or cand > w):
+                                and (w is None or cand > w):
                             w = cand
                     if w is not None and w >= 1:
                         lf.width = w
