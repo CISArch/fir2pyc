@@ -167,7 +167,8 @@ pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-o
   - 30 种原语映射（含有符号/无符号选择、动态移位、popc 等）
   - 跨层级裸 UInt 宽度推断（自底向上 + hint 不动点 + 孤儿兜底）
   - 层级 instance（pyc.Instance）+ 内存寄存器堆降级
-  - v2p 复位 tie-off 约定（%pyc_rst/%pyc_clk tie-off）
+  - v2p 复位 tie-off 约定（%pyc_rst/%pyc_clk tie-off；无条件装载或读取 reset 的
+    无复位 reg 的 init 跟随 next，不依赖 pyc_rst 的接法）
 - `src/fir2pyc/evalfir.py` — 周期级参考求值器（对拍 golden）
 - `tools/masstest.py` — 批量 emit+pyc-opt
 

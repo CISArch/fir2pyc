@@ -14,10 +14,10 @@ runs the posedge tick/commit and negedge bookkeeping).
 Reset: cycle 0 is a reset cycle.  The golden evaluator runs `reset_cycle`
 (regreset regs take init); the driver asserts the module reset port (a
 stimulus column) for that edge.  The trailing pyc_rst arg stays a tie-off
-(0) in the driver, exactly as in production flows (v2p testbenches drive
-.pyc_rst(1'b0)): bare FIRRTL regs have no reset, so on both sides they
-latch their D tree on every edge including the reset one, matching the
-lowering's `bare reg = %pyc_rst tie-off + init 0` emission.  Comparison
+(0) in the driver (v2p testbenches drive .pyc_rst(1'b0)); --pyc-rst-reset
+instead drives it from the module reset, the way flows that lower design
+resets onto pyc_rst do.  Bare FIRRTL regs latch their D tree on every edge
+including the reset one under either convention.  Comparison
 still starts at cycle 1 for modules with regreset regs and at cycle 0 for
 plain-reg-only designs.
 
@@ -71,10 +71,7 @@ int main(int argc, char** argv) {
       vals.push_back(x);
     }
 %%DRIVES%%
-    // pyc_rst is a tie-off arg (always 0; the v2p convention this flow
-    // lowers bare regs against -- see lower.py module docstring).  The
-    // module's own reset port (a stimulus column) handles regreset regs.
-    dut.pyc_rst = pyc::cpp::Bits<1>{ 0x0ull };
+    dut.pyc_rst = %%PYCRST%%;  // tie-off, or the reset column with --pyc-rst-reset
     dut.eval();  // settle combinational outputs from current state + inputs
     std::cout << "ST " << c%%PRINTS%% << "\n";
     dut.%%CLK%% = pyc::cpp::Bits<1>{1};
@@ -324,6 +321,7 @@ def run(args) -> int:
     # C++ wire members for every driven input / read output; verify by name.
     in_members = []   # (stim column index preserved via in_leaves order)
     clk_member = None
+    rst_member = None
     for key, _w, kind in in_leaves:
         mem = _member(_mlir_name(key))
         if mem not in members:
@@ -333,6 +331,8 @@ def run(args) -> int:
             return 2
         if kind == "clock" and clk_member is None:
             clk_member = mem
+        if kind in ("reset", "asyncreset") and rst_member is None:
+            rst_member = mem
         if kind != "clock":
             in_members.append((mem, key, _leaf_width(in_leaves, key)))
     if clk_member is None and not clockless:
@@ -373,6 +373,12 @@ def run(args) -> int:
         else:
             for i in range(_kwords(w)):
                 prints.append(f" << \" \" << dut.{mem}.word({i})")
+    pycrst = "pyc::cpp::Bits<1>{ 0x0ull }"
+    if getattr(args, "pyc_rst_reset", False):
+        if rst_member is None:
+            print("--pyc-rst-reset: module has no reset port", file=sys.stderr)
+            return 2
+        pycrst = f"dut.{rst_member}"
     tmpl = COMB_DRIVER_TEMPLATE if clockless else DRIVER_TEMPLATE
     driver = (tmpl
               .replace("%%CLASS%%", symbol)
@@ -380,6 +386,7 @@ def run(args) -> int:
               .replace("%%DRIVES%%", "\n".join(drives))
               .replace("%%CLK%%", clk_member or "pyc_clk")
               .replace("%%PRINTS%%", "".join(prints)))
+    driver = driver.replace("%%PYCRST%%", pycrst)
     driver_path = workdir / "driver.cpp"
     driver_path.write_text(driver)
 

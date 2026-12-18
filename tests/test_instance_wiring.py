@@ -17,7 +17,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -271,11 +270,6 @@ circuit T :
 """
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "firtool 3.3 canonicalises 'reset => (const 0, self)' to a bare "
-    "firrtl.reg, so the never-reset init is no longer visible to the "
-    "dialect front end; the bare-register init-0 convention applies "
-    "(docs/fir-dialect-frontend.md, known differences)"))
 def test_never_reset_reg_tracks_next_during_reset(tmp_path):
     """`reset => (UInt<1>("h0"), x)` marks a register the RTL never resets.
 

@@ -302,7 +302,11 @@ def main(argv=None) -> int:
     p.add_argument("--golden-only", action="store_true",
                    help="run only the evalfir golden evaluator and dump the "
                         "cycle-by-cycle value trace (no pycc/C++ comparison; "
-                        "evalfir mode only)")
+                       "evalfir mode only)")
+    p.add_argument("--pyc-rst-reset", action="store_true",
+                   help="drive the trailing pyc_rst tie-off from the module "
+                        "reset instead of constant 0 (flows that lower design "
+                        "resets onto pyc_rst)")
     p.add_argument("--max-print", type=int, default=5,
                    help="max mismatching cycle/ports to print (default 5)")
     p.add_argument("--workdir",

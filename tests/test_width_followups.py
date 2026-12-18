@@ -93,15 +93,14 @@ circuit T :
 def test_conditional_reg_holds_current_value(tmp_path):
     body = func_body(emit(tmp_path, COND_REG_FIR), "T")
     reg = re.search(r"^\s*(%\w+) = pyc\.reg", body, re.M).group(1)
-    zero = re.search(r"^\s*(%\w+) = pyc\.constant 0 : i8", body,
-                     re.M).group(1)
+    zeros = set(re.findall(r"^\s*(%\w+) = pyc\.constant 0 : i8", body, re.M))
     muxes = re.findall(
         r"pyc\.mux (%\w+), (%\w+), (%\w+) : i1, i8, i8 -> i8", body)
     assert muxes, body
     # The folded next-value must fall back to the register's Q output.
     assert any(false == reg for _sel, _true, false in muxes), body
     # A constant-0 false arm would clobber the register hold.
-    assert not any(false == zero for _sel, _true, false in muxes), body
+    assert not any(false in zeros for _sel, _true, false in muxes), body
 
 
 # ---------------------------------------------------------------------------

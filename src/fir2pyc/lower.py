@@ -30,11 +30,13 @@ convention of verilog2pyc):
   5. extmodule instances: outputs tied to their DEFAULT parameter (the
      plusarg_reader stub semantics of the verilog flow).
   6. v2p reset tie-off convention: every func gets a trailing %pyc_rst
-     !pyc.reset argument (reads as 0 when undriven); bare FIRRTL regs use it
-     so designs without reset keep their state.
+     !pyc.reset argument (reads as 0 when undriven).
 
 Approximations (each counted via note() and reported):
-  - bare `reg` (no reset): %pyc_rst + init 0 (FIRRTL leaves it undefined).
+  - bare `reg` (no reset): init follows next (unconditional loads) or
+    `en ? next : q` when the register reads reset as data, so it never
+    resets whatever the trailing %pyc_rst carries; other conditional bare
+    regs keep init 0 (power-up 0; a write landing during pyc_rst is lost).
     A bare reg whose every driver feeds literal 0 (or that has no driver at
     all) is constant 0 under the x-0 convention and is folded away at emission
     (`fold_dead_reg` stat) -- the same fold firtool makes; otherwise the
@@ -1985,6 +1987,7 @@ class ModuleLower:
                 self.lines.append(f"  {nw} = pyc.wire : {lf.pyctype()}")
                 clk = self._reg_clock(r, root)
                 rst, init = self._reg_reset_init(r, lf)
+                follow_next = init is None
                 has_uncond = any(c is None for c, _v, _r in lf.drivers)
                 if lf.drivers and not has_uncond:
                     # conditional-only register: enable = OR(driver conds)
@@ -2000,6 +2003,14 @@ class ModuleLower:
                     # forever (en=1 + undriven D would load const 0 -- e.g.
                     # CSRFile reg_misa losing its reset value after cycle 0)
                     en = self._const(0, 1)
+                init_wire = None
+                if follow_next:
+                    if en == self._const(1, 1):
+                        init = nw
+                    else:
+                        init = init_wire = self.tmp()
+                        self.lines.append(
+                            f"  {init} = pyc.wire : {lf.pyctype()}")
                 if key in self.flush_reg_keys:
                     # i1-reset variant: en must also fire on the flush.
                     # Keep the un-flushed enable (const or its own wire) and
@@ -2014,6 +2025,12 @@ class ModuleLower:
                 self.lines.append(
                     f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, "
                     f"{init}{self._probe_attr(lf)} : {lf.pyctype()}")
+                if init_wire is not None:
+                    mx = self.tmp()
+                    t = lf.pyctype()
+                    self.lines.append(
+                        f"  {mx} = pyc.mux {en}, {nw}, {q} : i1, {t}, {t} -> {t}")
+                    self.lines.append(f"  pyc.assign {init_wire}, {mx} : {t}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
 
@@ -2061,26 +2078,17 @@ class ModuleLower:
         return self._arg_ssa(clk)
 
     def _reg_reset_init(self, r: Reg, lf: Leaf) -> tuple:
-        if r.reset is None:
-            return self.rst_arg, self._const(0, lf.width)
-        if r.reset.kind == "lit" and r.reset.value == 0:
-            # `reset => (UInt<1>("h0"), x)` declares a register the RTL *never*
-            # resets -- it keeps loading `next` through the whole reset window.
-            # Approximating that with the primary reset freezes the register at
-            # a constant while reset is asserted, which desynchronises designs
-            # that rely on those registers being seeded during reset.  Rocket's
-            # Frontend `s1_pc` is exactly this: it is unreset on purpose so the
-            # fetch loop seeds itself from `s2_pc` (the reset vector) during
-            # reset.  Honouring "no reset" is expressible with the existing op
-            # by using `next` as the reset value.
+        if r.reset is None or (r.reset.kind == "lit" and r.reset.value == 0):
+            # Never resets: init=None makes _emit_regs track `en ? next : q`
+            # while pyc_rst is asserted; a conditional bare reg that never
+            # reads reset keeps init 0 (the hold mux is a polled comb op).
             self.stats["unreset_reg"] = self.stats.get("unreset_reg", 0) + 1
-            # `init = next` reproduces "no reset": during reset the register
-            # simply keeps tracking its next value, exactly as the RTL does.
-            try:
-                ssa, _w, _sg = self._fold_driver(lf.drivers, lf, lf.path)
-                return self.rst_arg, ssa
-            except LowerError:
-                return self.rst_arg, self._const(0, lf.width)
+            unconditional = any(c is None for c, _v, _r in lf.drivers)
+            if (unconditional or r.reset is not None
+                    or any(self._reads_reset(v) or self._reads_reset(c)
+                           for c, v, _r in lf.drivers)):
+                return self.rst_arg, None
+            return self.rst_arg, self._const(0, lf.width)
         rs = self.reset_leaf
         if self.flush_rst:
             net = self._reset_net_ssa(r.reset)
@@ -2111,6 +2119,23 @@ class ModuleLower:
                           f"-> primary reset")
                 rst = self._arg_ssa(rs)
         return rst, self._resolve_init(r.init, lf)
+
+    def _reads_reset(self, e: Expr, depth: int = 0, seen: set | None = None) -> bool:
+        """True if `e` (or a node it names) consumes a reset-typed signal."""
+        if e is None or depth > 16:
+            return False
+        try:
+            if expr_type(e, self.env).kind in ("reset", "asyncreset"):
+                return True
+        except LowerError:
+            pass
+        if e.kind == "ref":
+            decl = self.env.decls.get(e.name)
+            if isinstance(decl, Node) and e.name not in (seen or set()):
+                return self._reads_reset(decl.expr, depth + 1, (seen or set()) | {e.name})
+            return False
+        return any(self._reads_reset(x, depth + 1, seen)
+                   for x in [e.base, e.index, *e.args] if x is not None)
 
     def _resolve_init(self, e, lf: Leaf) -> str:
         if e is None:
