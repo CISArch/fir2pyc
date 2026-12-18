@@ -75,7 +75,8 @@ Ops without hardware meaning (`firrtl.assert`, `firrtl.printf`,
 
 - `reset => (const 0, self)` arrives as a plain `firrtl.reg`; firtool has
   already normalised the "never resets" idiom away, so its init expression is
-  gone. The textual front end used that init as the register's cycle-0 value;
-  the dialect front end falls back to the bare-register 0 convention.
+  gone. Both front ends now lower bare registers the same way: an
+  unconditional (or reset-reading) bare register tracks next and never
+  resets; other conditional ones keep the power-up-0 init.
 - `firrtl.invalidvalue` is a value, not a statement.
 - Width inference is unchanged: bare `!firrtl.uint` means "unknown".
