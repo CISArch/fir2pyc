@@ -128,6 +128,7 @@ def test_sync_mem_nm_entry_address(tmp_path):
     _ren, raddr, _wv, waddr, _wd, _ws, _clk = ops[0].split(
         '"pyc.sync_mem_nm"(', 1)[1].split(") {", 1)[0].split(", ")
     assert "depth = 100" in ops[0] and "(i1, i7, i1, i7, i32, i4," in ops[0], ops[0]
+    assert 'read_mode = "forward"' in ops[0], ops[0]
     for name in (raddr, waddr):
         assert not any(x.startswith(name + " = pyc.shli ") for x in lines), name
 
