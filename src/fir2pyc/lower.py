@@ -2915,7 +2915,7 @@ class ModuleLower:
             st["resolving"] = False
         wv, wa, wd, ws = wops
         attrs = (f'depth = {info["depth"]}, '
-                 f'name = "{self._mem_op_name()}", read_mode = "old", '
+                 f'name = "{self._mem_op_name()}", read_mode = "forward", '
                  'rd_ports = 1, wr_ports = 1, '
                  'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
         bm = self.tmp()
