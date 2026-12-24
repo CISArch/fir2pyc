@@ -168,3 +168,55 @@ def test_mem_port_writing_other_field_keeps_leaf(tmp_path):
     decode = [ln for ln in text.splitlines()
               if re.search(r"= pyc\.eq %arg\d+, %v\d+ : i2, i2 -> i1", ln)]
     assert len(decode) == 8, len(decode)
+
+
+LANE_MEM_FIR = """\
+FIRRTL version 1.1.0
+circuit M :
+  module M :
+    input clock : Clock
+    input reset : UInt<1>
+    input raddr : UInt<7>
+    input waddr : UInt<7>
+    input wdata : UInt<32>
+    input we : UInt<1>
+    output rdata : UInt<32>
+
+    smem m : UInt<8>[4] [128]
+
+    read mport r = m[raddr], clock
+    write mport w = m[waddr], clock
+    when we :
+      w[0] <= bits(wdata, 7, 0)
+      w[1] <= bits(wdata, 15, 8)
+      w[2] <= bits(wdata, 23, 16)
+      w[3] <= bits(wdata, 31, 24)
+    node lo = cat(r[1], r[0])
+    node hi = cat(r[3], r[2])
+    rdata <= cat(hi, lo)
+"""
+
+
+def test_vector_mem_lanes_named_by_vector_index(tmp_path):
+    # Chisel splits a wide memory into byte lanes `UInt<8>[N]` and reassembles the
+    # read data with a `cat` whose MSB lane (`r[N-1]`) is resolved FIRST. The lane
+    # storage ops must still be numbered by vector index (lane [0] -> _mem_1), not by
+    # that discovery order ([N-1] -> _mem_1), so an external image loader can address
+    # `mem_k` as byte k-1 exactly like firtool's `wdata_0 = data[7:0]`.
+    text, _ = run_emit(tmp_path, LANE_MEM_FIR)
+    lines = [ln.strip() for ln in text.splitlines()]
+    extract_lsb = {}  # ssa value -> lsb of the wdata byte slice it holds
+    for ln in lines:
+        m = re.match(r"(%v\d+) = pyc\.extract %arg4 \{lsb = (\d+), msb = \d+\} : i32 -> i8", ln)
+        if m:
+            extract_lsb[m.group(1)] = int(m.group(2))
+    assert len(extract_lsb) == 4, extract_lsb
+    ops = [ln for ln in lines if 'pyc.sync_mem_nm"(' in ln]
+    assert len(ops) == 4, ops
+    lane_to_byte = {}
+    for ln in ops:
+        name = re.search(r'name = "M_mem_(\d+)"', ln).group(1)
+        wd = ln.split('pyc.sync_mem_nm"(', 1)[1].split(") {", 1)[0].split(", ")[4]
+        lane_to_byte[int(name)] = extract_lsb[wd]
+    # lane k holds byte k-1, i.e. bits [8(k-1)+7 : 8(k-1)] of the written word
+    assert lane_to_byte == {1: 0, 2: 8, 3: 16, 4: 24}, lane_to_byte

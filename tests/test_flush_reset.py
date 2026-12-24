@@ -431,3 +431,170 @@ def test_rocket_fq_reset_is_dynamic(tmp_path: Path) -> None:
     assert callee == "ShiftQueue_rst_i1"
     q = func_body(mlir, "ShiftQueue_rst_i1")
     assert "pyc.mux " + args[1] in q
+
+
+# --- (h) variant closure through an OUTPUT port (BOOM ClockGroupAggregator) --
+#
+# Diplomacy's ClockGroupAggregator is a pure pass-through: `auto.in` is the
+# design reset and `auto.out` hands it to every clock group.  Driven by i1
+# data at the top (UInt<1> reset), the variant used to return the pyc_rst
+# tie-off on `auto.out` -- there is no i1 -> !pyc.reset cast -- silently
+# detaching every downstream domain (ibus/pbus/mbus in ExampleRocketSystem).
+
+PASS_THROUGH_FIR = """
+circuit Top :
+  module Leaf :
+    input clock : Clock
+    input reset : Reset
+    input d : UInt<8>
+    output q : UInt<8>
+    reg r : UInt<8>, clock with :
+      reset => (reset, UInt<8>("h0"))
+    r <= d
+    q <= r
+
+  module Agg :
+    input clock : Clock
+    input auto_in : { reset : Reset}
+    output auto_out : { reset : Reset}
+    wire w : { reset : Reset}
+    w is invalid
+    w <= auto_in
+    auto_out <= w
+
+  module Top :
+    input clock : Clock
+    input reset : UInt<1>
+    input flush : UInt<1>
+    input d : UInt<8>
+    output q : UInt<8>
+    inst a of Agg
+    a.clock <= clock
+    node fr = or(reset, flush)
+    a.auto_in.reset <= fr
+    inst u of Leaf
+    u.clock <= clock
+    u.reset <= a.auto_out.reset
+    u.d <= d
+    q <= u.q
+"""
+
+
+def test_variant_closure_through_output_port(tmp_path: Path) -> None:
+    mlir, _err = emit(tmp_path, PASS_THROUGH_FIR)
+    assert has_func(mlir, "Agg_rst_i1_auto_in_reset"), "pass-through needs a variant"
+    # The variant's reset-typed OUTPUT follows its converted input: i1, not
+    # !pyc.reset, and it returns the forwarded i1 rather than the tie-off.
+    vtypes, vnames = sig(mlir, "Agg_rst_i1_auto_in_reset")
+    rst_in = vnames.index("auto_inreset")
+    assert vtypes[rst_in].endswith("i1")
+    head = mlir[mlir.index("func.func @Agg_rst_i1_auto_in_reset("):]
+    m = re.search(r"func\.func @Agg_rst_i1_auto_in_reset\(.*?\) -> (.*?) attributes", head, re.S)
+    assert m and m.group(1).strip() == "i1", (
+        "the variant must return auto_out.reset as i1 data, "
+        f"got {m.group(1).strip() if m else '?'}")
+    av = func_body(mlir, "Agg_rst_i1_auto_in_reset")
+    m = re.search(r"return (.*) : i1", av)
+    assert m and m.group(1).strip() == f"%arg{rst_in}", (
+        "the variant must forward its own i1 reset to auto_out, "
+        f"got {m.group(1).strip() if m else '?'}")
+    # ... so the consumer behind the pass-through becomes a variant too and
+    # receives the i1 net, never the parent's pyc_rst tie-off.
+    assert has_func(mlir, "Leaf_rst_i1"), "closure must cross the output port"
+    top = func_body(mlir, "Top")
+    args, callee = instance_of(top, "Leaf_rst_i1")
+    assert callee == "Leaf_rst_i1"
+    ltypes, lnames = sig(mlir, "Leaf_rst_i1")
+    leaf_rst = lnames.index("reset")
+    assert ltypes[leaf_rst].endswith("i1")
+    aargs, _acallee = instance_of(top, "Agg_rst_i1_auto_in_reset")
+    aouts = re.search(r"pyc\.instance .*?name = \"a\"\} : \(.*?\) -> (.*?)\n",
+                      top, re.S)
+    assert aouts and aouts.group(1).strip() == "i1", (
+        "the pass-through instance's result must be typed i1")
+    # Leaf's reset operand must be the Agg result, not the trailing pyc_rst.
+    a_inst = re.search(r"(%v\d+) = pyc\.instance .*?name = \"a\"\}", top)
+    assert a_inst, "Agg instance op not found"
+    assert args[leaf_rst] == a_inst.group(1), (
+        "Leaf's reset must come from the Agg variant's i1 output, "
+        f"got {args[leaf_rst]}")
+
+
+# Two pass-throughs in series: Top -> Agg2 -> Agg -> Leaf.  The planner only
+# learns that Agg's output is i1 once Leaf's variant exists, and then that
+# Agg2's output is i1 once Agg's variant exists, so the i1-output facts arrive
+# in different fix-point rounds.  Every pyc.instance result type must still
+# agree with what its callee actually returns (pycc rejects the module
+# otherwise), which is what the stale-snapshot bug violated.
+CASCADE_FIR = """
+circuit Top :
+  module Leaf :
+    input clock : Clock
+    input reset : Reset
+    input d : UInt<8>
+    output q : UInt<8>
+    reg r : UInt<8>, clock with :
+      reset => (reset, UInt<8>("h0"))
+    r <= d
+    q <= r
+
+  module Agg :
+    input clock : Clock
+    input auto_in : { reset : Reset}
+    output auto_out : { reset : Reset}
+    wire w : { reset : Reset}
+    w is invalid
+    w <= auto_in
+    auto_out <= w
+
+  module Agg2 :
+    input clock : Clock
+    input auto_in : { reset : Reset}
+    output auto_out : { reset : Reset}
+    inst a of Agg
+    a.clock <= clock
+    a.auto_in <= auto_in
+    auto_out <= a.auto_out
+
+  module Top :
+    input clock : Clock
+    input reset : UInt<1>
+    input flush : UInt<1>
+    input d : UInt<8>
+    output q : UInt<8>
+    inst a of Agg2
+    a.clock <= clock
+    node fr = or(reset, flush)
+    a.auto_in.reset <= fr
+    inst u of Leaf
+    u.clock <= clock
+    u.reset <= a.auto_out.reset
+    u.d <= d
+    q <= u.q
+"""
+
+
+def _result_types_match_callees(mlir: str) -> list[str]:
+    """Every pyc.instance's written result types vs. its callee's return."""
+    rets = {}
+    for m in re.finditer(r"^  func\.func @([A-Za-z0-9_]+)\(.*?\) -> (.*?) attributes",
+                         mlir, re.M):
+        rets[m.group(1)] = [t.strip() for t in
+                            m.group(2).strip().strip("()").split(",")]
+    bad = []
+    for m in re.finditer(
+            r"pyc\.instance .*?\{callee = @([A-Za-z0-9_]+), name = \"([^\"]+)\"\} "
+            r": \([^)]*\) -> (.*?)\n", mlir, re.S):
+        callee, iname = m.group(1), m.group(2)
+        written = [t.strip() for t in m.group(3).strip().strip("()").split(",")]
+        if callee in rets and written != rets[callee]:
+            bad.append(f"{iname} -> @{callee}: call-site {written} vs callee {rets[callee]}")
+    return bad
+
+
+def test_instance_result_types_match_callee_signatures(tmp_path: Path) -> None:
+    mlir, _err = emit(tmp_path, CASCADE_FIR)
+    assert has_func(mlir, "Agg_rst_i1_auto_in_reset")
+    assert has_func(mlir, "Agg2_rst_i1_auto_in_reset"), "second-level closure"
+    bad = _result_types_match_callees(mlir)
+    assert not bad, "pyc.instance result types disagree with callee:\n  " + "\n  ".join(bad)

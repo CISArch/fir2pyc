@@ -508,10 +508,20 @@ class ModuleLower:
         self.flush_rst = False
         self.flush_rst_keys: "frozenset[str]" = frozenset()
         self.flush_rst_leaves: dict = {}   # leaf key -> i1 reset port
+        # reset-typed OUTPUT leaves a variant carries as i1 data: a reset net
+        # that enters as i1 and leaves through an output port (Diplomacy
+        # ClockGroupAggregator auto.in -> auto.out) has no !pyc.reset to
+        # return, so the output follows the input's type and the parent
+        # hands it on as i1 data too.
+        self.flush_rst_out_leaves: set = set()
         self.child_symbols: dict = {}      # module name -> emitted symbol
         self.variant_symbols: dict = {}    # module name -> i1-reset variant
+        self.variant_lowers: dict = {}     # (module, keys) -> variant ModuleLower
         self.inst_variant: dict = {}       # instance name -> call child variant
         self.inst_i1_reset: set = set()    # instance leaf key -> i1 argument
+        # instance name -> set of child-side output leaf paths that the
+        # callee variant returns as i1 (filled by the variant planner)
+        self.variant_i1_outs: dict = {}
         self.flush_reg_keys: set = set()   # leaf key -> reset folded into d/en
         self.flush_reg_reset: dict = {}    # leaf key -> reset expression
         self.flush_reg_sig: dict = {}      # leaf key -> resolved i1 flush
@@ -607,6 +617,18 @@ class ModuleLower:
         if (lf.is_input and isinstance(decl, Port)
                 and not self._is_i1_reset_leaf(lf)):
             return self._arg_ssa(lf)
+        if lf.kind == "clock":
+            # Exact trace under last-connect semantics: through whole-bundle
+            # connects and Diplomacy clock pass-throughs down to an input
+            # clock port.  The canonical member of its root domain is used so
+            # pycc's CheckClockDomainsPass sees one clock per domain.
+            kind, tlf = self._resolve_clock_leaf_raw(lf, set())
+            kind, tlf = self._resolve_clock_leaf_raw(lf, set())
+            if kind == "leaf" and tlf is not None:
+                tlf = self.clock_canon.get(tlf.key(), tlf)
+                return self._arg_ssa(tlf)
+            if kind == "const0":
+                return self._arg_ssa(self.pyc_clk_leaf())
         if lf.kind in ("reset", "asyncreset"):
             net = self._reset_leaf_ssa(lf)
             if net is not None:
@@ -1850,11 +1872,35 @@ class ModuleLower:
                 f"{self.mod.name}: i1-reset variant leaves not found: "
                 f"{', '.join(sorted(missing))}")
         self.flush_rst_leaves = {k: self.leaves[k] for k in self.flush_rst_keys}
+        self._rescan_i1_outputs()
+
+    def _rescan_i1_outputs(self) -> bool:
+        """Refresh flush_rst_out_leaves; True when the set grew.
+
+        A reset-typed OUTPUT whose driver is not a plain reset net is
+        carried by i1 data (it traces back to one of the converted input
+        leaves, possibly through wires/nodes).  There is no i1 -> !pyc.reset
+        cast, so the output must be typed i1 as well; otherwise _emit_return
+        would fall back to the pyc_rst tie-off and silently detach every
+        consumer of this reset domain.  Whether an output is i1 depends on
+        which child instances are variants, so the variant planner calls
+        this again whenever one of them changes."""
+        if not self.flush_rst:
+            return False
+        before = len(self.flush_rst_out_leaves)
+        for p in self.mod.ports:
+            for lf in self.port_leaves(p):
+                if lf.is_input or lf.kind not in ("reset", "asyncreset"):
+                    continue
+                if not self._reset_leaf_net(lf):
+                    self.flush_rst_out_leaves.add(lf.key())
+        return len(self.flush_rst_out_leaves) != before
 
     def _is_i1_reset_leaf(self, lf: Leaf) -> bool:
         return (self.flush_rst
                 and lf.kind in ("reset", "asyncreset")
-                and lf.key() in self.flush_rst_leaves)
+                and (lf.key() in self.flush_rst_leaves
+                     or lf.key() in self.flush_rst_out_leaves))
 
     def _sig_type(self, lf: Leaf) -> str:
         if self._is_i1_reset_leaf(lf):
@@ -1880,7 +1926,7 @@ class ModuleLower:
                     rn.append(self._arg_name(lf))
         self.sig_results = results
         if results:
-            rts = ", ".join(lf.pyctype() for lf in results)
+            rts = ", ".join(self._sig_type(lf) for lf in results)
             if len(results) == 1:
                 ret = f" -> {rts}"
             else:
@@ -2253,8 +2299,9 @@ class ModuleLower:
                         ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
                         ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
                         argvals.append(ssa)
-            pclk = (self._arg_ssa(self.clock_leaf) if self.clock_leaf is not None
-                    else self._arg_ssa(self.pyc_clk_leaf()))
+            _pclk0 = self._primary_clock_leaf()
+            pclk = self._arg_ssa(_pclk0 if _pclk0 is not None
+                                 else self.pyc_clk_leaf())
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
             base_tys = ", ".join(
@@ -2307,9 +2354,21 @@ class ModuleLower:
         if info is None or self._ext_stubbed(info["module"]):
             return None
         for lf in info["out"]:
-            if lf.path == path and not lf.is_clockish:
-                return self._prewire_instance_output(lf)
+            if lf.path != path:
+                continue
+            if lf.is_clockish and not self._inst_out_is_i1(root, path):
+                # A genuine !pyc.clock/!pyc.reset output cannot be carried by
+                # an iN wire; leave it to _clockish_value (instance-output
+                # branch once the provider has emitted).
+                continue
+            return self._prewire_instance_output(lf)
         return None
+
+    def _inst_out_is_i1(self, root: str, path: str) -> bool:
+        """True when a callee variant returns this reset-typed output as i1
+        data (flush_rst_out_leaves), so it is an ordinary data net in the
+        parent and may be forwarded through a pyc.wire like any other."""
+        return path in self.variant_i1_outs.get(root, ())
 
     def _ext_stubbed(self, mod) -> bool:
         return (mod.ext and self.stub_extmodules
@@ -2405,8 +2464,16 @@ class ModuleLower:
                     ssa, w, sg = self._fold_driver(lf.drivers, lf, lf.path)
                     ssa, w, _s2 = self._extend(ssa, w, sg, lf.width, lf.signed())
                     argvals.append(ssa)
-            pclk = (self._arg_ssa(self.clock_leaf) if self.clock_leaf is not None
-                    else self._arg_ssa(self.pyc_clk_leaf()))
+            # Implicit trailing pyc_clk/pyc_rst arguments.  A module whose only
+            # input clock lives inside a bundle (ClockSinkDomain.auto.clock_in,
+            # SystemBus, FixedClockBroadcast) has clock_leaf == None, and the
+            # old code then handed the never-toggling pyc_clk tie-off to every
+            # child -- dead logic.  _primary_clock_leaf() also knows the
+            # bundle clock that the clock-domain pass proved to be the
+            # module's single root clock.
+            _pclk = self._primary_clock_leaf()
+            pclk = self._arg_ssa(_pclk if _pclk is not None
+                                 else self.pyc_clk_leaf())
             argvals = argvals + [pclk, self.rst_arg]
             args = ", ".join(argvals)
             tys_in = ", ".join(
@@ -2419,7 +2486,19 @@ class ModuleLower:
             callee = f'{{callee = @{sym}, name = "{iname_u}"}}'
             if outs:
                 reslist = [self.tmp() for _ in outs]
-                res_tys = ", ".join(lf.pyctype() for lf in outs)
+                # Result types must agree with what the callee actually
+                # returns.  The planner's variant_i1_outs snapshot can be
+                # stale (a child's i1 outputs may have grown in a later
+                # fix-point round), so ask the callee variant itself.
+                i1_outs = set(self.variant_i1_outs.get(iname, ()))
+                callee_v = self.variant_lowers.get(
+                    (info["module"].name, vk)) if vk else None
+                if callee_v is not None and callee_v.flush_rst_out_leaves:
+                    i1_outs |= {lf.path for lf in outs
+                                if lf.path[1:] in callee_v.flush_rst_out_leaves}
+                res_tys = ", ".join(
+                    "i1" if lf.path in i1_outs else lf.pyctype()
+                    for lf in outs)
                 if len(outs) == 1:
                     ty = f" : ({tys_in}) -> {res_tys}"
                 else:
@@ -2522,6 +2601,48 @@ class ModuleLower:
                     if v is None:
                         continue
                     add_root_deps(v, deps[n])
+
+        # A clock/reset net reaches an instance through plain wires (Diplomacy
+        # childReset <- clockSinkNodeIn.reset <- fixedClockNode.anon_out), and
+        # the leaf-level scan above only sees the first hop (`childReset`), so
+        # the broadcast instance that actually drives the net is not recorded
+        # as a provider.  It then emits after its consumers, inst_out_ssa is
+        # still empty when they resolve the net, and _clockish_value falls back
+        # to the pyc_rst tie-off -- silently detaching that reset domain.  Walk
+        # each instance's clock/reset input leaves through their wire drivers
+        # down to the instance outputs behind them.
+        for n, info in self.inst_info.items():
+            for lf in info["in"]:
+                if not lf.is_clockish:
+                    continue
+                wl = lf
+                wseen = set()
+                for _hop in range(32):
+                    ds = wl.drivers
+                    prov = rel = None
+                    for _c, v, r in reversed(ds):
+                        if v is None:
+                            continue
+                        prov, rel = v, r
+                        break
+                    if prov is None:
+                        break
+                    peeled = self._peel_ref(prov)
+                    if peeled is None:
+                        break
+                    root, path = peeled
+                    path += rel or ""      # whole-bundle connect carries the leaf in rel
+                    if root in inst_roots and root != n:
+                        deps[n].add(root)
+                        break
+                    if root in wseen or not isinstance(
+                            self.env.decls.get(root), (Wire, Inst)):
+                        break
+                    wseen.add(root)
+                    nxt = self._leaf_at(root, path)
+                    if nxt is None or not nxt.is_clockish:
+                        break
+                    wl = nxt
 
         # Kahn topological sort
         from collections import deque
@@ -2783,11 +2904,46 @@ class ModuleLower:
     # several write ports: FIRRTL resolves them by connect priority (LAST
     # connect wins, see _fold_pairs) while the op resolves same-address
     # conflicts by port index, so they are folded into one port first.
-    def _mem_op_name(self) -> str:
-        self._mem_op_seq += 1
-        n = f"{self.symbol}_mem_{self._mem_op_seq}"
+    def _mem_field_op_name(self, info: dict, field: str) -> str:
+        """Storage-op name of one leaf field of a real memory, by VECTOR INDEX.
+
+        `_mem_op_name` hands out `..._mem_<n>` in emission order, i.e. the order in
+        which reads of the fields happen to be resolved first. For a vector-of-UInt
+        memory such as Chisel's byte-lane `smem mem : UInt<8>[8][N]` that order is the
+        order of the `cat` that reassembles the read data (MSB lane first), so the
+        lane numbering came out reversed w.r.t. the FIRRTL vector index and w.r.t.
+        firtool's `wdata_0 = data[7:0]`. The model is self-consistent either way, but
+        anything that addresses the lanes from outside (a testbench loading an image
+        into the generated byte-lane arrays, a VCD/trace viewer) needs `<n>` to track
+        the vector index.
+
+        So the first time any field of a memory is named, a CONTIGUOUS block of
+        numbers `[base+1 .. base+N]` (N = number of leaf fields) is reserved from the
+        module-wide counter, and field `[k]` is pinned to `base+k+1`. Contiguity and
+        the shared counter keep names unique across the module's other memories; a
+        field that is never emitted just leaves a hole in the block (harmless: names
+        only have to be unique).
+        """
+        names = info.setdefault("field_op_names", {})
+        n = names.get(field)
+        if n is not None:
+            return n
+        if "op_base" not in info:
+            info["op_base"] = self._mem_op_seq
+            self._mem_op_seq += len(info["leaf_types"])
+        k = 0
+        for p, _t in info["leaf_types"]:
+            if p == field:
+                break
+            k += 1
+        else:
+            k = len(info["leaf_types"])
+            info["op_base"] += 1
+            self._mem_op_seq += 1
+        n = f"{self.symbol}_mem_{info['op_base'] + k + 1}"
         while n in self.arg_names_used:  # PYC945: no port-path collision
             n += "_"
+        names[field] = n
         return n
 
     _MAX_MEM_READ_PORTS = 64        # pyc.async_mem_nm: rd_ports in 1..64
@@ -2883,7 +3039,7 @@ class ModuleLower:
         wv, wa, wd, ws = wops
         ren = self._const(1, 1)
         attrs = (f'depth = {info["depth"] * st["nb2"]}, '
-                 f'name = "{self._mem_op_name()}", rd_ports = 1, '
+                 f'name = "{self._mem_field_op_name(info, field)}", rd_ports = 1, '
                  'wr_ports = 1, '
                  'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
         init = st.get("init")
@@ -2915,7 +3071,7 @@ class ModuleLower:
             st["resolving"] = False
         wv, wa, wd, ws = wops
         attrs = (f'depth = {info["depth"]}, '
-                 f'name = "{self._mem_op_name()}", read_mode = "forward", '
+                 f'name = "{self._mem_field_op_name(info, field)}", read_mode = "forward", '
                  'rd_ports = 1, wr_ports = 1, '
                  'operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 1>')
         bm = self.tmp()
@@ -3027,7 +3183,12 @@ class ModuleLower:
             return
         vals = []
         for lf in outs:
-            if lf.is_clockish:
+            if lf.key() in self.flush_rst_out_leaves:
+                # reset-typed output carried as i1 data: fold it like any
+                # data leaf so the converted input reaches the caller.
+                ssa, _w, _s = self._fold_pairs(lf.drivers, 1, False)
+                vals.append(ssa)
+            elif lf.is_clockish:
                 vals.append(self._clockish_value(lf))
             else:
                 ssa, _w, _s = self._fold_driver(lf.drivers, lf)
@@ -3038,11 +3199,11 @@ class ModuleLower:
         # body, so ops may reference forward and back-fill them afterwards.
         self._emit_real_mems()
         if len(vals) == 1:
-            self.lines.append(f"  return {vals[0]} : {outs[0].pyctype()}")
+            self.lines.append(f"  return {vals[0]} : {self._sig_type(outs[0])}")
         else:
             self.lines.append(
                 f"  return {', '.join(vals)} : "
-                f"{', '.join(lf.pyctype() for lf in outs)}")
+                f"{', '.join(self._sig_type(lf) for lf in outs)}")
 
     # ---------------- clockish resolution ----------------
     def _resolve_clock_leaf_raw(self, lf: Leaf, seen: set) -> tuple:
@@ -3052,73 +3213,34 @@ class ModuleLower:
           ('leaf', input_port_Leaf)  -- resolved cleanly to a module input clock
           ('const0', None)           -- resolved cleanly to constant-0 / invalidated clock
           ('approx', None)           -- cannot resolve cleanly (gated / muxed / data clock)
+
+        Only the LAST unconditional driver counts: an `invalidate` or a
+        default `asClock(0)` written before it is completely overwritten, and
+        a conditional driver after it means the clock is muxed.  This is
+        what lets a whole-bundle connect (`u.auto.in <= auto.in`, carrying
+        `.member.sbus_0.clock` in the residual path) resolve through
+        Diplomacy's ClockGroup / FixedClockBroadcast pass-throughs to a
+        real input clock instead of the never-toggling pyc_clk tie-off.
         """
         decl = self.env.decls.get(lf.root)
-        if (lf.is_input and isinstance(decl, Port)
-                and not self._is_i1_reset_leaf(lf)):
-            return self._arg_ssa(lf)
-        if lf.kind in ("reset", "asyncreset"):
-            net = self._reset_leaf_ssa(lf)
-            if net is not None:
-                return net
-        seen = _seen or set()
+        if lf.is_input and isinstance(decl, Port):
+            return ("leaf", lf)
         k = lf.key()
         if k in seen:
-            raise LowerError(f"clockish cycle at {lf.full()}")
-        seen.add(k)
-        # A clock/reset produced by an instance (e.g. an ext clock gate) is a
-        # real net, not a reference to the primary clock.
-        for cond, val, _rel in lf.drivers:
-            if cond is not None or val is None:
-                continue
-            peeled = self._peel_ref(val)
-            if peeled is None:
-                continue
-            root, path = peeled
-            if root in self.inst_info and (
-                    not self.stub_extmodules
-                    or self._ext_kept(self.inst_info[root]["module"])):
-                ssa = self.inst_out_ssa.get((root, path))
-                if ssa is not None:
-                    return ssa
-        # single unconditional passthrough driver?
-        passthrough = None
-        ok = True
-        for cond, val, _rel in lf.drivers:
-            if cond is None and val is not None and val.kind == "ref":
-                passthrough = val.name
-            else:
-                ok = False
-                break
-        if ok and passthrough is not None and passthrough != lf.root:
-            decl = self.env.decls.get(passthrough)
-            if decl is not None and not isinstance(decl, (MemPort, MemDecl)):
-                target_kind = None
-                if isinstance(decl, Port):
-                    target_kind = decl.type.kind
-                elif isinstance(decl, (Wire, Reg)):
-                    target_kind = decl.type.kind
-                if target_kind in ("clock", "reset", "asyncreset"):
-                    tlf = self.leaf(passthrough, "", decl.type,
-                                    is_input=isinstance(decl, Port)
-                                    and decl.direction == "input")
-                    return self._clockish_value(tlf, seen)
-        # approximation: primary clock/reset, else the tie-off args
-        primary = self.clock_leaf if lf.kind == "clock" else self.reset_leaf
-        if primary is not None and self._is_i1_reset_leaf(primary):
-            primary = None      # converted to data: fall back to the tie-off
-        if primary is None:
-            tie = self.pyc_clk_leaf()
-            self.stats["approx_clock"] += 1
-            self.note("approx_clock",
-                      f"{self.mod.name}.{lf.full()}: clockish drivers "
-                      f"({len(lf.drivers)}) -> {tie.root} tie-off")
-            return self._arg_ssa(tie)
-        self.stats["approx_clock"] += 1
-        self.note("approx_clock",
-                  f"{self.mod.name}.{lf.full()}: clockish drivers "
-                  f"({len(lf.drivers)}) -> primary {primary.root}")
-        return self._arg_ssa(primary)
+            return ("approx", None)
+        seen = seen | {k}
+        if not lf.drivers:
+            return ("const0", None)
+        last_uncond = -1
+        for i, (cond, _val, _rel) in enumerate(lf.drivers):
+            if cond is None:
+                last_uncond = i
+        if last_uncond < 0 or last_uncond != len(lf.drivers) - 1:
+            return ("approx", None)
+        _cond, val, rel = lf.drivers[last_uncond]
+        if val is None:
+            return ("const0", None)
+        return self._resolve_clock_expr_raw(val, rel or "", seen)
 
     # ---------------- reset net classification ----------------
     def _is_i1_key(self, key: str) -> bool:
@@ -3167,6 +3289,10 @@ class ModuleLower:
             return False
         decl = self.env.decls.get(lf.root)
         if isinstance(decl, Inst) and not lf.is_input:
+            # An output the callee variant returns as i1 data is not a
+            # !pyc.reset net: the consumer must become a variant as well.
+            if lf.path in self.variant_i1_outs.get(lf.root, ()):
+                return False
             return True       # instance output: a reset source net
         if lf.is_input and isinstance(decl, Port):
             return True
@@ -3263,7 +3389,27 @@ class ModuleLower:
                 if lf is None or not lf.is_input or self._is_i1_reset_leaf(lf):
                     return None
                 return self._arg_ssa(lf)
-            if isinstance(decl, (Wire, Inst)):
+            if isinstance(decl, Inst):
+                # An instance OUTPUT leaf (e.g. a FixedClockBroadcast's
+                # anon_out.reset) is driven by the instance itself: it has no
+                # connect drivers, so following `lf.drivers` returns None and
+                # the caller falls back to the pyc_rst tie-off -- which silently
+                # detaches the whole reset domain from its real reset. Resolve it
+                # through the instance's own SSA result instead (same lookup
+                # _reset_leaf_ssa does for a directly-named output leaf).
+                lf = self._leaf_at(root, path)
+                if lf is None or lf.kind not in ("reset", "asyncreset"):
+                    return None
+                if not lf.is_input:
+                    return self.inst_out_ssa.get((root, path))
+                ds = lf.drivers
+                if not ds:
+                    return None
+                cond, val, rel2 = ds[-1]
+                if cond is not None or val is None:
+                    return None
+                return self._reset_net_ssa(val, seen, rel2 or "")
+            if isinstance(decl, Wire):
                 lf = self._leaf_at(root, path)
                 if lf is None or lf.kind not in ("reset", "asyncreset"):
                     return None
@@ -4287,14 +4433,32 @@ def _plan_reset_variants(base_lowers, make_variant):
     hands its own i1 resets down, so the children it instantiates can need
     variants as well; iterate until the set stabilises.  `make_variant`
     builds and collects the variant ModuleLower for (module, reset leaves).
+
+    The closure also runs through output ports: a variant that returns a
+    reset-typed output as i1 (flush_rst_out_leaves) turns that net into data
+    for the parent, whose consuming instances then need variants too.  Record
+    the i1 outputs on the parent as soon as the callee variant exists so the
+    next `_inst_variant_keys` pass sees them.
     """
-    queue = list(base_lowers)
+    queue = [(ml, 0) for ml in base_lowers]
     variants = {}
+    # parents that instantiate each module (base AND variant lowers): a
+    # variant whose outputs just turned i1 changes what ITS parents see
+    parents: dict = {}
+
+    def _reg_parents(ml):
+        for info in ml.inst_info.values():
+            if not info["module"].ext:
+                parents.setdefault(info["module"].name, []).append(ml)
+
+    for ml in base_lowers:
+        _reg_parents(ml)
     idx = 0
     while idx < len(queue):
-        ml = queue[idx]
+        ml, pass_no = queue[idx]
         idx += 1
-        for info in ml.inst_info.values():
+        changed = False
+        for iname, info in ml.inst_info.items():
             sub = info["module"]
             if sub.ext:
                 continue
@@ -4303,10 +4467,28 @@ def _plan_reset_variants(base_lowers, make_variant):
                 continue
             vk = (sub.name, keys)
             if vk in variants:
-                continue
-            v = make_variant(sub.name, keys)
-            variants[vk] = v
-            queue.append(v)
+                v = variants[vk]
+            else:
+                v = make_variant(sub.name, keys)
+                variants[vk] = v
+                queue.append((v, 0))
+                _reg_parents(v)
+            ml.inst_variant[iname] = keys
+            i1_outs = {lf.path for lf in info["out"]
+                       if lf.path[1:] in v.flush_rst_out_leaves}
+            if i1_outs and ml.variant_i1_outs.get(iname) != i1_outs:
+                # A newly-visible i1 output can turn further reset inputs of
+                # THIS module into data: rescan it after the current pass.
+                ml.variant_i1_outs[iname] = i1_outs
+                changed = True
+        # ... and can turn one of THIS module's own reset-typed outputs into
+        # i1 data, which its parents must see: rescan, then revisit parents.
+        if ml._rescan_i1_outputs() and pass_no < 16:
+            for pm in parents.get(ml.mod.name, ()):
+                if not any(p is pm for p, _n in queue):
+                    queue.append((pm, 0))
+        if changed and pass_no < 16:
+            queue.append((ml, pass_no + 1))
     return variants
 
 
@@ -4323,6 +4505,114 @@ def _ext_symbol(mod) -> str:
     if not re.match(r"^[A-Za-z_]", s):
         s = "ext_" + s
     return s
+
+
+def _compute_clock_passthrough_and_domains(lowers: list, top: str) -> None:
+    """Bottom-up clock passthrough + top-down clock domain equivalence.
+
+    1. Bottom-up: for every module, record which output clock ports are pure
+       passthroughs of an input clock port (or constant-0).  This allows
+       parents to trace clocks across ClockGroupAggregator / ClockSinkDomain /
+       FixedClockBroadcast without falling back to tie-offs.
+    2. Top-down: propagate root clock domain IDs from `top` into every module.
+       When multiple input clock ports of a module are proven to always carry
+       the exact same single root clock domain (e.g. ExampleRocketSystem's
+       io.aggregator_0..5.clock or CSRFile's clock & io.ungated_clock), unify
+       them to one canonical !pyc.clock block argument so pycc's modular
+       CheckClockDomainsPass sees no spurious cross-domain paths.
+    """
+    ml_by_name = {ml.mod.name: ml for ml in lowers}
+    passthrough_by_mod: dict = {}
+
+    # 1. Bottom-up passthrough summary
+    for ml in reversed(lowers):
+        ml.clock_passthrough_by_mod = passthrough_by_mod
+        pmap: dict = {}
+        if ml.mod.ext:
+            # An extmodule's clock output (e.g. EICG_wrapper.out, a gated
+            # clock) is a real net produced by the instance, NOT a
+            # pass-through of its input: the gate can stop the clock, so the
+            # consumers must be driven by the instance's SSA result rather
+            # than by the ungated parent clock.  Leave the map empty so the
+            # exact resolver reports "approx" for it and _clockish_value
+            # falls through to the instance-output branch.  Domain analysis
+            # still attributes it to the module's primary clock domain below.
+            passthrough_by_mod[ml.mod.name] = pmap
+            continue
+        for p in ml.mod.ports:
+            for lf in ml.port_leaves(p):
+                if lf.kind != "clock" or lf.is_input:
+                    continue
+                kind, tlf = ml._resolve_clock_leaf_raw(lf, set())
+                if kind == "leaf" and tlf is not None:
+                    pmap[lf.key()] = tlf.key()
+                elif kind == "const0":
+                    pmap[lf.key()] = "__const0__"
+        passthrough_by_mod[ml.mod.name] = pmap
+
+    # 2. Top-down root clock domain propagation
+    domains: dict = {ml.mod.name: {} for ml in lowers}
+    top_ml = ml_by_name[top]
+    for p in top_ml.mod.ports:
+        for lf in top_ml.port_leaves(p):
+            if lf.kind == "clock" and lf.is_input:
+                domains[top][lf.key()] = {lf.key()}
+
+    changed = True
+    while changed:
+        changed = False
+        for ml in lowers:
+            my_doms = domains[ml.mod.name]
+            for _iname, info in ml.inst_info.items():
+                child_name = info["module"].name
+                if child_name not in domains:
+                    continue
+                c_doms = domains[child_name]
+                for lf in info["in"]:
+                    if lf.kind != "clock":
+                        continue
+                    c_key = lf.path[1:] if lf.path.startswith(".") else lf.path
+                    kind, tlf = ml._resolve_clock_leaf_raw(lf, set())
+                    if kind == "leaf" and tlf is not None:
+                        src_set = my_doms.get(tlf.key(), set())
+                    elif kind == "const0":
+                        src_set = {"__const0__"}
+                    else:
+                        if ml.clock_leaf is not None and my_doms.get(ml.clock_leaf.key()):
+                            src_set = my_doms[ml.clock_leaf.key()]
+                        else:
+                            src_set = {f"__approx_{ml.mod.name}_{lf.key()}"}
+                    if not src_set:
+                        continue
+                    dst = c_doms.setdefault(c_key, set())
+                    before = len(dst)
+                    dst.update(src_set)
+                    if len(dst) != before:
+                        changed = True
+
+    # 3. Canonicalize equivalent input clock ports per module
+    for ml in lowers:
+        in_clks = [lf for p in ml.mod.ports for lf in ml.port_leaves(p)
+                   if lf.kind == "clock" and lf.is_input]
+        groups: dict = {}
+        for lf in in_clks:
+            ds = domains[ml.mod.name].get(lf.key(), set())
+            real_ds = {x for x in ds if x != "__const0__"}
+            if len(real_ds) == 1:
+                d = next(iter(real_ds))
+                groups.setdefault(d, []).append(lf)
+        ml.clock_canon = {}
+        for _d, members in groups.items():
+            canon = ml.clock_leaf if (ml.clock_leaf in members) else members[0]
+            for m in members:
+                ml.clock_canon[m.key()] = canon
+        if ml.clock_leaf is not None:
+            ml.primary_clock_leaf = ml.clock_leaf
+        elif len(groups) == 1:
+            members = next(iter(groups.values()))
+            ml.primary_clock_leaf = members[0]
+        elif len(in_clks) == 1:
+            ml.primary_clock_leaf = in_clks[0]
 
 
 def _strip_clock_type(t: FirType) -> "FirType | None":
@@ -4587,8 +4877,14 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
 
     variants = _plan_reset_variants(base_lowers, _make_variant)
     lowers = base_lowers + list(variants.values())
+    # (module, reset keys) -> variant ModuleLower.  At emit time a parent
+    # asks the callee variant which of its outputs are i1 data so the
+    # pyc.instance result types agree with the callee's signature even when
+    # the planner's variant_i1_outs snapshot is stale.
+    variant_lowers = {k: v for k, v in variants.items()}
     for ml in lowers:
         ml.variant_symbols = variant_symbols
+        ml.variant_lowers = variant_lowers
     if variant_symbols:
         note("stats", f"flush_rst_variants={len(variant_symbols)}")
 
@@ -4623,6 +4919,7 @@ def lower_circuit(circuit: Circuit, top: str, note=lambda k, d: None,
     # -- re-read the final type width into every leaf
     for ml in lowers:
         ml.sync_leaf_widths_from_types()
+    _compute_clock_passthrough_and_domains(lowers, top)
     for ml in lowers:
         for iname, info in ml.inst_info.items():
             keys = ml._inst_variant_keys(info)
