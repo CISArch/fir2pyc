@@ -5,10 +5,33 @@ rebuild the AST defined in `fir2pyc.ast`, and reuse the existing lowering
 pipeline unchanged. `emit` on a `.fir` file runs firtool first to produce
 this MLIR.
 
-Input is FIRRTL 3.3.0 only (`/tmp/rocket_3.3.0.fir`, 555 modules). The 1.1.0
-dump is legacy and is not part of the acceptance path.
+Input is FIRRTL 3.3.0 (`/tmp/rocket_3.3.0.fir`, 555 modules). A FIRRTL 1.1.0
+file also goes through firtool 1.62 and fir2pyc, as long as the front end
+absorbs the 1.x spellings that differ from 2+; see "Legacy FIRRTL 1.x input".
 
     .fir --firtool--> generic FIR dialect MLIR --firdump--> JSON --loader--> AST --> pyc MLIR
+
+## Legacy FIRRTL 1.x input
+
+The rocket-chip used by the ESSENT demo (3aa01f8, Chisel 3.5.6) emits FIRRTL
+1.1.0, and firtool 1.62 still reads it.  Two spellings need care:
+
+- **Literal sub-access index.**  1.x writes a constant vector index as a
+  sub-access, `v[UInt<1>("h0")]`; 2+ writes `v[0]`.  `to_ast._h_subaccess`
+  folds a literal in-range index into a `subindex`, because the lowering
+  (`_lhs_leaf_list`) expects every dynamic index to precede the static links of
+  an access chain; `sectored_entries[<const>][0].valid[idx] <= ...` otherwise
+  fails with `bad index [0] at sectored_entries[0].valid`.  An index past the
+  end of the vector stays a sub-access.  (The pre-firtool text parser used to
+  do this folding; the dialect front end lost it.)
+- **Integer literals.**  `UInt<W>("h..")` is required by a 1.x header, and
+  firtool rejects the radix form `0h..` there (and the string form from 3.0 on).
+  A literal rewrite on the `.fir` text has to keep the spelling of the file it
+  edits.
+
+The full ESSENT DefaultConfig (275,367 lines, FIRRTL 1.1.0) emits unmodified
+and yields byte-identical MLIR to the same file with every constant index
+rewritten to a static one.  Tests: `tests/test_const_subaccess.py`.
 
 ## Parser strategy
 

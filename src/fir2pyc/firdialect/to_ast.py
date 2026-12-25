@@ -379,6 +379,28 @@ def _h_subindex(b: _Builder, op: Op, body: list) -> None:
     b.env[op.results[0]] = Expr(kind="subindex", base=base, idx=idx or 0)
 
 
+def _const_index(op: Op, index: Expr):
+    """The static position of a literal sub-access index, else None.
+
+    FIRRTL 1.x (Chisel 3.5) spells a constant vector index as a sub-access,
+    `v[UInt<1>("h0")]`, where FIRRTL 2+ writes the static `v[0]`.  The lowering
+    expects every dynamic index to precede the static links of an access chain
+    (`dyn_links` / `rest_static` in `_lhs_leaf_list`), so a constant sub-access
+    in front of `[k].field[idx]` is rejected with "bad index".  Treating the
+    literal as a static index gives both spellings the same shape.
+
+    An index past the end of the vector keeps its dynamic meaning (never
+    selects an element) and is left as a sub-access.
+    """
+    if index.kind != "lit" or index.signed:
+        return None
+    base_t = op.operand_types[0] if op.operand_types else None
+    size = getattr(base_t, "size", -1)
+    if getattr(base_t, "kind", "") == "vector" and 0 <= index.value < size:
+        return index.value
+    return None
+
+
 def _h_subaccess(b: _Builder, op: Op, body: list) -> None:
     base = b.value(op, op.operands[0])
     if len(op.operands) > 1:
@@ -387,6 +409,10 @@ def _h_subaccess(b: _Builder, op: Op, body: list) -> None:
         index = Expr(kind="ref", name=_unquote(_bracket(op).lstrip("%")))
     if base.kind == "invalid":
         b.env[op.results[0]] = base
+        return
+    static = _const_index(op, index)
+    if static is not None:
+        b.env[op.results[0]] = Expr(kind="subindex", base=base, idx=static)
         return
     b.env[op.results[0]] = Expr(kind="subaccess", base=base, index=index)
 
