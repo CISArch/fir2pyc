@@ -1,7 +1,6 @@
-"""Test environment: make firtool 1.62.0 visible to CLI subprocesses."""
+"""Test configuration for fir2pyc.
 
-import os
-import shutil
-
-os.environ.setdefault("FIRTOOL", os.environ.get("FIRTOOL")
-                      or shutil.which("firtool") or "firtool")
+Tests that need firtool read FIRTOOL from the environment (or PATH).  Tests
+that need a large external design read its path from ROCKET_FIR and are
+skipped when it is not set.
+"""

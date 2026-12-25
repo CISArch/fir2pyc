@@ -1,105 +1,77 @@
-# FIRRTL-dialect front end
+# FIRRTL 方言前端
 
-The front end of fir2pyc: take the FIRRTL dialect MLIR that CIRCT emits,
-rebuild the AST defined in `fir2pyc.ast`, and reuse the existing lowering
-pipeline unchanged. `emit` on a `.fir` file runs firtool first to produce
-this MLIR.
+fir2pyc 的唯一输入路径：firtool 把 FIRRTL 转为 generic FIRRTL 方言 MLIR，
+前端读取该 MLIR，重建 `fir2pyc.ast` 定义的模块 AST，再交给 `lower.py` 降级。
+`emit` 子命令接收 `.fir` 时先调用 firtool；`emit-mlir` 直接接收已转换的 MLIR。
 
-Input is FIRRTL 3.3.0 (`/tmp/rocket_3.3.0.fir`, 555 modules). A FIRRTL 1.1.0
-file also goes through firtool 1.62 and fir2pyc, as long as the front end
-absorbs the 1.x spellings that differ from 2+; see "Legacy FIRRTL 1.x input".
+    .fir --firtool--> generic FIRRTL 方言 MLIR --walk/ir/to_ast--> AST --lower--> pyc MLIR
 
-    .fir --firtool--> generic FIR dialect MLIR --firdump--> JSON --loader--> AST --> pyc MLIR
+## 输入版本
 
-## Legacy FIRRTL 1.x input
+- 目标输入为 FIRRTL 3.x，firtool 与 circt Python 绑定版本须一致（1.62.0）。
+- FIRRTL 1.x 写法经 `to_ast` 兼容处理，见下节。
 
-The rocket-chip used by the ESSENT demo (3aa01f8, Chisel 3.5.6) emits FIRRTL
-1.1.0, and firtool 1.62 still reads it.  Two spellings need care:
+## FIRRTL 1.x 兼容
 
-- **Literal sub-access index.**  1.x writes a constant vector index as a
-  sub-access, `v[UInt<1>("h0")]`; 2+ writes `v[0]`.  `to_ast._h_subaccess`
-  folds a literal in-range index into a `subindex`, because the lowering
-  (`_lhs_leaf_list`) expects every dynamic index to precede the static links of
-  an access chain; `sectored_entries[<const>][0].valid[idx] <= ...` otherwise
-  fails with `bad index [0] at sectored_entries[0].valid`.  An index past the
-  end of the vector stays a sub-access.  (The pre-firtool text parser used to
-  do this folding; the dialect front end lost it.)
-- **Integer literals.**  `UInt<W>("h..")` is required by a 1.x header, and
-  firtool rejects the radix form `0h..` there (and the string form from 3.0 on).
-  A literal rewrite on the `.fir` text has to keep the spelling of the file it
-  edits.
+Chisel 3.5 等旧版本生成的 FIRRTL 1.1.0 可由 firtool 1.62 读取，但有两处写法需要特别处理：
 
-The full ESSENT DefaultConfig (275,367 lines, FIRRTL 1.1.0) emits unmodified
-and yields byte-identical MLIR to the same file with every constant index
-rewritten to a static one.  Tests: `tests/test_const_subaccess.py`.
+- **常量下标的子访问**：1.x 把常量向量下标写成子访问（`v[UInt<1>("h0")]`），
+  3.x 写成 `v[0]`。`to_ast._h_subaccess` 把区间内的常量下标折叠为 `subindex`。
+  这是因为降级逻辑（`_lhs_leaf_list`）要求动态下标位于访问链中所有静态环节之前；
+  未折叠时会报 `bad index`。越界的常量下标保留为子访问。
+- **整数字面量**：1.x 头部要求 `UInt<W>("h..")` 形式，firtool 拒绝 `0h..` 基数写法。
+  对 `.fir` 文本做字面量改写时须保持原文件的写法。
 
-## Parser strategy
+验证：`tests/test_const_subaccess.py`。
 
-No hand-written MLIR parser. Parsing is done in Python by the CIRCT bindings:
+## 解析方式
+
+不手写 MLIR 解析器。使用 circt 绑定解析 generic 形式：
 
     pip install circt==1.62.0
 
-`circt.ir.Module.parse(text)` with `Context.allow_unregistered_dialects = True`
-parses the **generic** form into real MLIR objects (operations, regions,
-blocks, block arguments, attributes, types). Measured on the 94 MB 3.3.0 dump:
-read plus parse 3.9 s, recursive walk 13.8 s, 564,490 ops, 555 modules, and the
-op histogram matches the C++ MLIR parser run exactly.
+`circt.ir.Module.parse(text)` 配合 `Context.allow_unregistered_dialects = True`
+将 generic 形式解析为真实的 MLIR 对象（操作、区域、块、块参数、属性与类型）。
 
-Limits: the wheel ships no FIRRTL dialect, so the pretty (custom-syntax) form
-cannot be parsed; input must be `--mlir-print-op-generic`. Operations are
-generic `Operation` objects (read `operation.name`, `operands`, `results`,
-`attributes`; no typed accessors), and types are only available as printed
-strings. The wheel version must match firtool (1.62 here).
+限制：wheel 中不含 FIRRTL 方言，无法解析 pretty（自定义语法）形式，输入必须是
+`--mlir-print-op-generic` 输出。操作为通用 `Operation` 对象（通过 `operation.name`、
+`operands`、`results`、`attributes` 访问，没有类型化访问器），类型只能以字符串形式获取。
 
-## Generic form notes
+## generic 形式对照
 
 | | pretty | generic |
 | --- | --- | --- |
-| fields | `%io[q]` | `{fieldIndex = 1 : i32}` |
-| ports | `@M(in %clock: ..., out %io: ...)` | `^bb0(%arg0: ...)` plus `portNames` / `portDirections` |
-| multi result | `%w_data, %w_port = ...` | `%1:2 = ...`, used as `%1#0` |
-| names | `interesting_name` | `name = "x", nameKind = #firrtl<name_kind interesting_name>` |
+| 字段 | `%io[q]` | `{fieldIndex = 1 : i32}` |
+| 端口 | `@M(in %clock: ..., out %io: ...)` | `^bb0(%arg0: ...)` 加 `portNames` / `portDirections` |
+| 多结果 | `%w_data, %w_port = ...` | `%1:2 = ...`，引用为 `%1#0` |
+| 名字 | `interesting_name` | `name = "x", nameKind = #firrtl<name_kind interesting_name>` |
 
-`portDirections` is a bit mask: bit i set means port i is an output
-(`-4 : i3` for clock/reset/io, `-32 : i6` for five inputs plus one output).
+`portDirections` 是位掩码：第 i 位为 1 表示端口 i 是输出（时钟/复位/io 为 `-4 : i3`，
+五个输入加一个输出为 `-32 : i6`）。字段名通过操作数的 bundle 类型按 `fieldIndex` 还原。
 
-Field names are recovered from the operand's bundle type via `fieldIndex`.
+## 模块组成
 
-## Modules
-
-| File | Role |
+| 文件 | 职责 |
 | --- | --- |
-| `src/fir2pyc/firdialect/walk.py` | circt bindings walk to `CircuitDecl` |
-| `src/fir2pyc/firdialect/ir.py` | dialect-level IR (ops, types, modules) |
-| `src/fir2pyc/firdialect/to_ast.py` | `CircuitDecl` to `ast.Circuit` |
-| `src/fir2pyc/fir_to_ast.py` | `.fir` -> firtool -> `CircuitDecl` -> `ast.Circuit` |
-| `src/fir2pyc/cli.py` | `emit` (with firtool) and `emit-mlir` subcommands |
+| `src/fir2pyc/firdialect/walk.py` | 通过 circt 绑定遍历 MLIR，得到 `CircuitDecl` |
+| `src/fir2pyc/firdialect/ir.py` | 方言层 IR（操作、类型、模块） |
+| `src/fir2pyc/firdialect/to_ast.py` | `CircuitDecl` → `ast.Circuit` |
+| `src/fir2pyc/fir_to_ast.py` | `.fir` → firtool → `CircuitDecl` → `ast.Circuit` |
+| `src/fir2pyc/cli.py` | `emit`（含 firtool）与 `emit-mlir` 子命令 |
 
-## Op whitelist policy
+## 白名单策略
 
-Translation is allow-list only. `to_ast.py` holds one handler per supported
-`firrtl.*` / `chirrtl.*` op. Any other op raises `UnsupportedOpError` with
-source location, op name and text, and nothing is emitted. Ops are added one at
-a time from those errors, each with a test.
+转换采用白名单。`to_ast.py` 为每个受支持的 `firrtl.*` / `chirrtl.*` 操作提供一个处理函数。
+不在白名单中的操作抛出 `UnsupportedOpError`，报告源位置、操作名与原文，不产生任何输出。
+每新增一个操作，需同时添加处理函数与对应单元测试。
 
-Ops without hardware meaning (`firrtl.assert`, `firrtl.printf`,
-`firrtl.skip`, `firrtl.attach`) are explicit no-ops rather than a catch-all.
+无硬件语义的操作（`firrtl.assert`、`firrtl.printf`、`firrtl.skip`、`firrtl.attach`）
+显式登记为空操作，不使用兜底规则。
 
-## Stages
+## 与文本前端的差异
 
-- M0: toolchain. `walk.py` turns the generic form into `CircuitDecl` via the
-  circt bindings, CLI wired; acceptance is a byte-identical `pycc --emit=cpp`
-  for one module.
-- M1: byte-identical C++ for the 16 fixtures; whitelist filled op by op.
-- M2: every leaf module of a real design passes `fir2pyc check`.
-- M3: full top level: Rocket TestHarness through C++ and Verilog.
-
-## Known differences from the textual front end
-
-- `reset => (const 0, self)` arrives as a plain `firrtl.reg`; firtool has
-  already normalised the "never resets" idiom away, so its init expression is
-  gone. Both front ends now lower bare registers the same way: an
-  unconditional (or reset-reading) bare register tracks next and never
-  resets; other conditional ones keep the power-up-0 init.
-- `firrtl.invalidvalue` is a value, not a statement.
-- Width inference is unchanged: bare `!firrtl.uint` means "unknown".
+- `reset => (const 0, self)` 在 firtool 解析阶段已被归一为普通 `firrtl.reg`，
+  初始化表达式丢失。两种前端对裸寄存器的处理一致：无条件或读取复位信号的裸寄存器
+  跟随 next 且不复位，其他有条件的寄存器保持上电初值 0。
+- `firrtl.invalidvalue` 是值而非语句。
+- 宽度推断与文本前端相同：裸 `!firrtl.uint` 表示“宽度未知”。

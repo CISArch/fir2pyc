@@ -1,4 +1,4 @@
-"""byte_mem ABI (6 operands) and single-counted stats."""
+"""pyc.async_mem_nm ABI (operand segments) and single-counted stats."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-ROCKET_FIR = Path.home() / "temp" / "fir" / "rocket_TestHarness_DefaultConfig.fir"
+ROCKET_FIR = Path(os.environ.get("ROCKET_FIR", "/nonexistent/ROCKET_FIR_not_set"))
 
 EXT_FIR = """\
 FIRRTL version 1.1.0

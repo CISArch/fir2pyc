@@ -1,6 +1,6 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/RecFNToIN.mlir":3:41)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/RecFNToIN.mlir":3:67)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/RecFNToIN.mlir":3:94)
+#loc = loc("RecFNToIN.mlir":3:41)
+#loc1 = loc("RecFNToIN.mlir":3:67)
+#loc2 = loc("RecFNToIN.mlir":3:94)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.module"() ({

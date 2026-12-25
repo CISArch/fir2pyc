@@ -1,6 +1,6 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:64)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:90)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:117)
+#loc = loc("Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:64)
+#loc1 = loc("Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:90)
+#loc2 = loc("Repeater_TLBundleA_a12d64s5k1z3u.mlir":3:117)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.module"() ({

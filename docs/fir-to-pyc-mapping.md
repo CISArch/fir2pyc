@@ -1,7 +1,7 @@
 # FIR → pyc 映射
 
 本文记录 FIRRTL 方言（`firtool --parse-only --mlir-print-op-generic` 的输出）
-经本前端转换成 pyc MLIR 的对应关系。输入固定为 FIRRTL 3.3.0。
+经本前端转换成 pyc MLIR 的对应关系。输入目标为 FIRRTL 3.x。
 
 两条前端（`.fir` 文本 / FIR 方言 MLIR）产出的 AST 相同，因此
 `src/fir2pyc/lower.py` 一行未改。下文左列是方言 op，中间是 AST 节点，
@@ -124,8 +124,6 @@ mux 链（后写覆盖先写），因此没有 block/region，产物是单一线
   `ceil(dataW/8)`，操作数依次为 `ren, raddr, wv, waddr, wdata, wstrb, clock`。
 - `pyc.sync_mem` **不使用**：它是“注册旧数据读”且只支持单读口，与寄存器堆
   返回新数据的语义不一致。
-- 代码注释与报错文案里仍写着历史名 `pyc.byte_mem`，但没有任何实际发射
-  （`grep '= "pyc.byte_mem"' lower.py` 为空），属于待清理的注释。
 - 该存储只支持 1 读 1 写；多端口深存储退回寄存器堆或报错。
 
 存储按**字段**展开：每个 bundle 叶子路径一条独立存储，读端口复用同一组写数据。
@@ -142,7 +140,7 @@ mux 链（后写覆盖先写），因此没有 block/region，产物是单一线
 `to_ast.py` 用一张表登记支持的 op，一项一个函数。表外的 op 抛
 `UnsupportedOpError`，消息含 `文件:行`、op 名与原文，**不产生任何输出**：
 
-    error: tests/fixtures/firdialect/3.3.0/X.mlir:122: unsupported op 'firrtl.resetCast': ...
+    error: <file>.mlir:122: unsupported op 'firrtl.resetCast': ...
 
 扩展流程：报错 → 加一个 handler + 一个单测 → 重跑夹具。禁止 catch-all
 静默跳过；`printf`/`assert`/`skip` 这类无硬件语义的 op 也是显式登记后丢弃。
@@ -152,19 +150,16 @@ mux 链（后写覆盖先写），因此没有 block/region，产物是单一线
     # 生成通用语法
     firtool --parse-only --mlir-print-op-generic in.fir -o generic.mlir
 
-    # 新前端
-    PYTHONPATH=src python3 -m fir2pyc.cli emit-mlir generic.mlir --module M -o new.mlir
+    # 通过 emit-mlir 降级
+    PYTHONPATH=src python3 -m fir2pyc.cli emit-mlir generic.mlir --top M -o out.mlir
 
-    # 与文本前端逐字节比对
-    PYTHONPATH=src python3 -m fir2pyc.cli emit in.fir --module M -o ref.mlir
-    tools/compare_cpp.sh ref.mlir new.mlir
-
-判据：`IDENTICAL`。M0 用 `ClockCrossingReg_w43` 已达成（6033 字节）。
+    # 与参考输出比对
+    tools/compare_cpp.sh ref.mlir out.mlir
 
 ## 已知差异与限制
 
 - `reset => (const 0, self)` 这种“永不复位”写法在 firtool 解析阶段已被归一成
-  普通 `firrtl.reg`，前端拿不到原写法；语义等价，但日志统计口径会变。
+  普通 `firrtl.reg`，前端拿不到原写法；语义等价。
 - `firrtl.invalidvalue` 是值而非语句，这里按 0 处理。
 - `firrtl.attach` 目前不在白名单。
 - 名字靠 `name` 属性；没有 `name` 的临时值用 SSA 号命名（如 `3`）。

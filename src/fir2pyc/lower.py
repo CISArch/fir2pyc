@@ -48,7 +48,7 @@ Approximations (each counted via note() and reported):
   - reg whose clock expression is not the primary clock port reference.
   - asClock/asAsyncReset-from-data and non-passthrough clockish wires.
 
-Emission contract: fir2pyc/docs/pyc_emit_contract.md (pyCircuit-dev, pyc4.0).
+Emission contract: docs/pyc_emit_contract.md.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class LowerError(Exception):
 
 MAX_WIDTH = 16384         # sanity cap (dshl widths can legitimately exceed 4k)
 ORPHAN_FB = False         # module-level orphan width fallback flag
-MAX_BANK_DEPTH = 64       # register-bank memory limit; beyond -> real byte_mem
+MAX_BANK_DEPTH = 64       # register-bank memory limit; beyond -> real async_mem_nm
 
 
 class _RealMemCycle(Exception):
@@ -599,10 +599,6 @@ class ModuleLower:
         return cur.name, path
     def _clockish_value(self, lf: Leaf, _seen=None) -> str:
         """Resolve a clock/reset leaf to a primary !pyc.clock/!pyc.reset arg."""
-        import os as _os
-        if _os.environ.get('F2P_TRACE'):
-            print('CLKV:', self.mod.name, lf.full(), 'kind', lf.kind,
-                  'is_input', lf.is_input, 'ndrivers', len(lf.drivers))
         decl = self.env.decls.get(lf.root)
         if (lf.is_input and isinstance(decl, Port)
                 and not self._is_i1_reset_leaf(lf)):
@@ -941,18 +937,12 @@ class ModuleLower:
                 return None
 
         def propagate_bits(e0, need0):
-            import os as _os
-            _dbg = _os.environ.get('F2P_TRACE') and self.mod.name == 'TageTable'
-            if _dbg:
-                print('PBITS:', str(e0)[:60], 'need', need0)
             """Push a width lower bound through width-monotone prim chains
             and node aliases onto the underlying bare leaves.  Returns True
             when any lower bound grew."""
             changed = False
             stack = [(e0, need0)]
             seen = set()
-            import os as _os
-            _dbg = _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable'
             while stack:
                 cur, need = stack.pop()
                 if cur is None or need <= 0:
@@ -961,8 +951,6 @@ class ModuleLower:
                 if ck in seen:
                     continue
                 seen.add(ck)
-                if _dbg:
-                    print('  prop:', str(cur)[:60], 'need', need)
                 try:
                     root, path = self._peel_static(cur)
                 except LowerError:
@@ -1058,12 +1046,6 @@ class ModuleLower:
                     walk_expr(st.init)
         walk_stmts(self.mod.body)
 
-        import os as _os
-        if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
-            for i, c in enumerate(cons):
-                if '_tag_T_3' in str(c[1]):
-                    print('CONS idx', i, ':', c[0], str(c[1])[:70], c[2])
-            print('total cons:', len(cons))
         # seed init-width lower bounds: a bare reg must hold its reset
         # init literal (FIRRTL InferWidths)
         for _dn, _dd in self.env.decls.items():
@@ -1146,16 +1128,6 @@ class ModuleLower:
             _rchg = refresh_types()
             if not changed and not _rchg:
                 break
-        import os as _os2
-        if _os.environ.get('F2P_DEBUG') and self.mod.name == 'TageTable':
-            print('LB after fixpoint (tag-related):')
-            for k, w in sorted(LB.items()):
-                if 'tag' in k[0] or 'ghist' in k[0] or 'update' in k[0]:
-                    print('  LB', k, '=', w)
-            for nn in ('_tag_T', '_tag_T_1', '_tag_T_2', '_tag_T_3', 'tag_history', 'tag_history_1', 'update_tag'):
-                t = self.env.types.get(nn)
-                print('  type', nn, '=', t.width if t is not None and t.kind in ('uint','sint') else (t.kind if t else None))
-
         for key, w in LB.items():
             root, path = key
             try:
@@ -1723,12 +1695,12 @@ class ModuleLower:
                 self.mems[s.name] = {"decl": s, "stub": True,
                                      "leaf_types": [], "depth": s.depth}
                 return
-            # map to a real pyc.byte_mem (byte-addressed depth, one op per
+            # map to a real pyc.async_mem_nm (byte-addressed depth, one op per
             # field); unmappable fields degrade to stubs at emission time
             self.stats["real_mem"] = self.stats.get("real_mem", 0) + 1
             self.note("real_mem",
                       f"{self.mod.name}.{s.name} depth={s.depth}: "
-                      f"pyc.byte_mem mapping")
+                      f"pyc.async_mem_nm mapping")
             self.mems[s.name] = {"decl": s, "real": True,
                                  "leaf_types": [(p, t) for p, t, _f in s.type.leaves()],
                                  "depth": s.depth}
@@ -1942,7 +1914,7 @@ class ModuleLower:
     def _emit_mems(self) -> None:
         for mname, info in self.mems.items():
             if info.get("real"):
-                continue  # byte_mem ops are emitted lazily (dependency order)
+                continue  # async_mem_nm ops are emitted lazily (dependency order)
             depth = info["depth"]
             abits = idx_width(depth)
             banks = {}
@@ -2750,8 +2722,7 @@ class ModuleLower:
         return ssa
 
     # ---- real memories (pyc.async_mem_nm) ----
-    # pyc.async_mem_nm replaced pyc.byte_mem (removed upstream in 4cf5d0f):
-    # byte-addressed, combinational read, synchronous write, N read ports x
+    # Byte-addressed memory, combinational read, synchronous write, N read ports x
     # M write ports in ONE op.  Contract (PYCOps.cpp AsyncMemNMOp::verify and
     # runtime/cpp/pyc_async_mem.hpp):
     #   operands  rens[R], raddrs[R], wvalids[W], waddrs[W], wdatas[W],
@@ -2766,7 +2737,7 @@ class ModuleLower:
     # enable), reads observe the pre-edge array, and when two write ports hit
     # the same address the HIGHER port index wins.
     # depth stays in bytes and a word index is still scaled by the field's
-    # byte stride, exactly as for byte_mem, so _real_mem_state/_real_mem_addr
+    # byte stride, so _real_mem_state/_real_mem_addr
     # are unchanged.
     #
     # ONE op per field (leaf path).  Reads are discovered lazily as the body
@@ -2973,8 +2944,8 @@ class ModuleLower:
             # memories produces wrong simulation results; the module
             # goes through the emit_error stub path (loud failure)
             raise LowerError(
-                f"memory {info['decl'].name}.{field} cannot use byte_mem "
-                f"({exc}); pyc.byte_mem supports 1R1W only — multi-port "
+                f"memory {info['decl'].name}.{field} cannot use async_mem_nm "
+                f"({exc}); multi-port "
                 f"deep memories require reg-bank (depth<=cap) or explicit "
                 f"--stub-oversized-mems")
         ssa = bm
@@ -2992,7 +2963,7 @@ class ModuleLower:
                 self._real_mem_ensure_all(info)
 
     def _real_mem_ensure_all(self, info: dict) -> None:
-        """Emit byte_mem ops for write-only fields (read fields emit lazily)."""
+        """Emit async_mem_nm ops for write-only fields (read fields emit lazily)."""
         s = info["decl"].name
         for field, t in info["leaf_types"]:
             st = self._real_mem_state(info, field, t.width)
@@ -3008,7 +2979,7 @@ class ModuleLower:
                 self._real_mem_op(info, field, self._const(0, st["abw"]))
             except _RealMemCycle as exc:
                 raise LowerError(
-                    f"memory {s}{field} cannot use byte_mem ({exc}); "
+                    f"memory {s}{field} cannot use async_mem_nm ({exc}); "
                     f"multi-port deep memories are unsupported — use "
                     f"--stub-oversized-mems to explicitly stub")
 

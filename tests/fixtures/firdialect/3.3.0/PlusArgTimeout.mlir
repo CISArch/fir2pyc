@@ -1,7 +1,7 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/PlusArgTimeout.mlir":3:127)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/PlusArgTimeout.mlir":4:46)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/PlusArgTimeout.mlir":4:72)
-#loc3 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/PlusArgTimeout.mlir":4:99)
+#loc = loc("PlusArgTimeout.mlir":3:127)
+#loc1 = loc("PlusArgTimeout.mlir":4:46)
+#loc2 = loc("PlusArgTimeout.mlir":4:72)
+#loc3 = loc("PlusArgTimeout.mlir":4:99)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.extmodule"() ({

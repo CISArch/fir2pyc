@@ -32,7 +32,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 
 # The shape is specific to Rocket's 40-bit PC, so the regression is pinned on
 # the real design when it is available (~15 s for one module).
-ROCKET_FIR = Path.home() / "temp" / "fir" / "rocket_TestHarness_DefaultConfig.fir"
+ROCKET_FIR = Path(os.environ.get("ROCKET_FIR", "/nonexistent/ROCKET_FIR_not_set"))
 
 
 def func_body(mlir: str, name: str) -> str:

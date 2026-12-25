@@ -1,180 +1,105 @@
-# fir2pyc — FIRRTL 直连 pyc MLIR 导入器（实验）
+# fir2pyc
 
-把 Chisel 生成的 .fir（FIRRTL 3.3）经 firtool 转成 FIRRTL 方言 MLIR，
-再 lowering 成 pyc textual MLIR（中间不经过 Verilog/Yosys）。动机与可行性
-结论见工作区 2026-11-11 会话记录。
+fir2pyc 把 FIRRTL（`.fir`，FIRRTL 3.x）转换为 pyCircuit 的 textual MLIR，
+供 `pycc` 继续编译为 Verilog 或 C++ 模型。
 
-## 前端与依赖
+输入由 CIRCT 的 `firtool` 解析为 generic FIRRTL 方言 MLIR，fir2pyc 再把它
+降低为 pyc 方言。转换过程不经过 Verilog 与 Yosys。
 
-只有一条前端：`src/fir2pyc/firdialect/` 读取 firtool `--parse-only
---mlir-print-op-generic` 的 generic FIRRTL 方言 MLIR，重建
-`src/fir2pyc/ast.py` 的模块 AST，再交给 `lower.py`。`emit` 子命令接受
-`.fir`，内部先跑 firtool；`emit-mlir` 直接接受已经转好的 `.mlir`。
-原先的自写 FIRRTL 文本解析器已删除。
+## 环境
 
-firtool 版本必须与 `circt` Python 绑定一致，当前固定为 **1.62.0**
-（`requirements.txt` 的 `circt==1.62.0`）。可执行文件通过 `FIRTOOL`
-环境变量指定，缺省在 `PATH` 中查找 `firtool`：
+- Python 3.11+
+- CIRCT Python 绑定，与 firtool 版本一致，固定为 **1.62.0**：
 
-    export FIRTOOL=/path/to/firtool-1.62.0/bin/firtool
+  ```bash
+  pip install -r requirements.txt   # circt==1.62.0, pytest
+  ```
 
-转换命令固定为：
+- firtool 1.62.0。通过 `FIRTOOL` 环境变量指定路径，未设置时在 `PATH` 中查找：
 
-    firtool --parse-only --mlir-print-op-generic in.fir -o generic.mlir
+  ```bash
+  export FIRTOOL=/path/to/firtool-1.62.0/bin/firtool
+  ```
 
-## 状态（文本前端已删除；以下为 2026-11-11 晚三轮 BOOM trim 实测记录）
+## 使用
 
-- 解析器：BoomTrimHarness.stripped.fir（344k 行 / 571 模块）**100% 解析**，
-  与文本行逐关键字对账零丢失。
-- **叶子模块 285 个中 281 个（98.6%）通过 pyc-opt**；余 4 个 = 裸 UInt 孤儿
-  模块守卫正确拒绝（全树模式由实例点 hint 解决）。
-- **关键子树模块 16/16 全过 pyc-opt**：BoomCore（53 万行）✓ CSRFile ✓ Rob ✓
-  RocketALU ✓ IntToFP ✓ TageTable/TageTable_4 ✓ TLXbar_sbus ✓ TLFIFOFixer ✓
-  BoomRAS ✓ MaxPeriodFibonacciLFSR_2 ✓ PTW ✓ BTBBranchPredictorBank ✓ 等。
-- **★全顶层 --top BoomTrimHarness（569 模块层级）emit 1,299,489 行 MLIR
-  通过 pyc-opt（pyc 方言验证器零错误）**——跨层级裸 UInt 宽度传播（自底向上
-  reverse-BFS 推断 + hint 不动点）实现；pycc 解析级错误（PYC911/932/953/
-  955-957）全部消除。
-- **★全顶层 pycc 完整硬件管线通过**：`pycc /tmp/f2p_top.mlir --emit=none
-  --logic-depth 1024` exit 0 零错误（51768 regs / 646726 state bits，
-  max_depth 513/1024）——569 模块 BOOM 设计从 FIRRTL 文本到完整 pyc 优化
-  管线全绿。pycc 必须用真实输出路径（`-o /dev/null` 会因 stats.json 权限误报）。
-- **★★全顶层 C++ model 159MB g++ 编译 exit 0 零错误**（`--emit=cpp
-  --no-state-opt` + `-ftemplate-depth=4096`）——FIRRTL→fir2pyc→pyc MLIR→
-  pycc→**可编译 C++** 完整链路历史性打通（需编译器侧 CppEmitter 修复：
-  叶模块 eval_comb_pass 第二遍收敛 + 保留名/类型名遮蔽守卫）。
-- **★全顶层 Verilog 产物**：`pycc --emit=verilog --logic-depth 1024` →
-  top.v 58MB / 571 modules / 零错误。
-- **等价对拍（cycle-accurate）**：`python3 -m src.fir2pyc.cli check <fir>
-  --module M [--cycles N] [--seed S]`——evalfir golden vs pycc C++ 逐拍逐叶
-  对比。已修复七个重大语义 bug（全部由对拍器驱动发现）：①寄存器 hold 语义
-  （en=OR(conds)）；②id() 悬空记忆化（动态 subaccess 读树退化）；③asSInt
-  扩展符号；④connect 顺序语义（first-wins→**last-wins**）；⑤propagate_bits
-  宽度膨胀（bits() 约束加宽显式声明 decl→shl 截断回绕）；⑥evalfir cvt 无符号
-  重解释；⑦wire 根 bulk connect flipped 深叶正向驱动（组合环）。MATCH 面
-  **★285/285 叶模块 100% 等价验证通过**（四轮扫面：sweep1 42 + sweep2 99 +
-  sweep3 60 + sweep4 96；最后两个例外也已修复——MemExeUnit_1 双根因清零
-  （evalfir mux SInt 符号 pad + pycc 运行时 sext<65,64> bug 绕过）、
-  BoomIOMSHR state-optimize greedy 收敛修复）。累计 14 个重大语义/工具 bug
-  由对拍驱动修复 + 4 个 pycc 编译器缺陷。见 docs/eqcheck_sweep4.md。
-- pycc 编译器侧修复（pyCircuit-dev 工作树，未提交）：SLPPackWiresPass
-  maxIterations 10→100 + 失败时 emitError（静默失败已消除）；中断合并
-  （retime-uncapped→dev）已解冲突可构建。
-
-## RocketChip 支持与实测（2026-11-12）
-
-FIRRTL 1.x 兼容层已落地（parser）：`<=`/`<-` 连接、`is invalid`、
-`reg ... with :` reset 块、printf/assert 跳过、`UInt<W>("h..")` 字面量、
-字面量下标折叠、数字 bundle 字段名（.0 / { 0 : ... }）、关键字撞名线
-（reg/write/invalidate 作标识符）、裸宽 reg init 宽度下界入 LB 约束。
-
-RocketChip DefaultConfig（freechips.rocketchip.system，FIRRTL 1.1.0，
-628 模块 / 15.8 万语句）实测：
-- 解析 100%；
-- 叶子 **219/220（99.5%）** 过 pyc-opt（唯一失败 = OptimizationBarrier_42
-  孤儿裸 UInt 守卫拒绝，与 BOOM 同族）；
-- **全顶层 TestHarness 58.6 万行 MLIR 过 pyc-opt + pycc 完整管线零错误**
- （--logic-depth 1024，29054 regs / 378575 bits，3 个 stub 模块）；
-- 等价对拍抽样 **11 PASS / 2 FAIL**（CSRFile：`reset=>(reset,lit)` 状态族
-  + iotime/bp.control 反向差异；DMIToTL：cycle-0 resp.valid 组合族——
-  均记录待查）；
-- BOOM 全量回归零影响（281/285 + LFSR_2/BoomRAS/CSRFile/DecodeUnit
-  check 全 PASS）。
-
-## 性能对比：fir2pyc vs Chisel 直出（-O3，Rocket DefaultConfig，2026-11-13）
-
-| 路径 | cycles/s (-O3) | 口径 |
-|---|---|---|
-| **Chisel FIRRTL → Verilog → Verilator** | **119,644** | 全设计（CPU 执行 boot ROM，29k regs） |
-| **fir2pyc → pycc C++** | **52,272** | 全设计（29,047 regs 全求值，空激励） |
-| fir2pyc → pycc Verilog → Verilator | *空壳* | SimDTM extmodule 常量 stub→iosuccess 折叠→全设计 DCE；需 pyc.ext_module 黑盒 |
-| ESSENT C++（参照，-O3） | 2039 Dhrystones/s | 全系统 dhrystone（471,043 cycles） |
-
-- Chisel→Verilator 是**真实工作负载**（CPU 执行指令）；fir2pyc C++ 是空激励（每周期全树求值但无状态翻转）。前者 2.3× 于后者。
-- BOOM trim 全顶层 C++ -O3：**226,163 cycles/s**（15.0× vs -O0）。
-- 空壳根因：SimDTM 是 extmodule 测试桥（debug 口↔fesvr DTM），fir2pyc stub 为常量→消费者折叠→Verilator 全设计 DCE；C++ 后端不做 DCE（每周期全树求值），数字仍有效。修复需 pyc.ext_module 黑盒支持（上游 PR#12 方向）。
-
-## 通用性审计与性能基线（2026-11-12）
-
-**通用性**（docs/generality_audit.md，riscv-mini 第三设计实证）：按模块名的行为特判
-为 **0**（TageTable 等命中全部是 env 门控调试钩子/注释）；第三设计 riscv-mini 零适配
-parse/emit/pyc-opt 全过（全顶层 93,596 行）；审计发现并修复 1 个真实语义 bug
-（SInt mux 扩宽 zext→sext，riscv-mini ImmGenWire 暴露）。3 处设计调参默认值已记录
-（ORPHAN_FB 无条件开、wire 排序 4000 叶上限、byte_mem 单写口）。
-
-**性能基线**（空激励周期口径，-O0，docs/perf_baseline.md）：
-
-| 设计 | 路径 | 吞吐 |
-|---|---|---|
-| BOOM trim 全顶层 | fir2pyc → pycc C++ | 15053.6 cycles/s |
-| Rocket DefaultConfig 全顶层 | fir2pyc → pycc C++（真实 byte_mem） | 3029.6 cycles/s |
-| Rocket 叶模块 | DecodeUnit / CSRFile / FetchBuffer | 84.1万 / 22.4万 / 7.85万 cycles/s |
-| Rocket 全系统 dhrystone | ESSENT C++（参照，同机同负载） | 2039 Dhrystones/s，471043 cycles |
-| Rocket 全顶层 | fir2pyc → pycc Verilog → **Verilator** (-O2) | 23.8M–32.5M cycles/s（空激励，change-driven eval 几乎零工作；同口径 C++ 3029——差距=pyc C++ 每拍固定扫描开销 vs Verilator 全变化门控） |
-
-Verilator 路径注意：pycc VerilogEmitter 未做 Verilog 关键字保留名处理（实例名
-`reg` 非法），当前用 sed 后处理 `(\w+) reg (` → ` reg_inst (` 绕过（7 处）；
-上游应将 CppEmitter 的 isReservedCppMemberName 同款守卫加到 VerilogEmitter。
-
-注：fir2pyc C++ 的全系统 dhrystone 需 SimDTM（extmodule 测试桥）黑盒化——当前 stub
-为常量，需 pyc.ext_module 支持（上游 PR#12 方向）。Chisel 直出 Verilog→Verilator 基线
-需 sbt/firrtl 工具链（本机未装）。
-
-## 用法
+运行前设置 `PYTHONPATH=src`（包位于 `src/fir2pyc`）。
 
 ```bash
-cd fir2pyc
-export FIRTOOL=/path/to/firtool-1.62.0/bin/firtool
-# 解析统计（内部经 firtool -> 方言 MLIR）
-python3 -m src.fir2pyc.cli parse <file.fir>
-# 单模块发射 + 工具链验证
-python3 -m src.fir2pyc.cli emit <file.fir> --module <Mod> -o out.mlir
-pyc-opt out.mlir -o /dev/null
-# 全电路（层级 instance，自底向上推断）
-python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> [--stub-oversized-mems] -o top.mlir
-# 直接吃 firtool 的 generic 方言 MLIR
-firtool --parse-only --mlir-print-op-generic <file.fir> -o generic.mlir
-python3 -m src.fir2pyc.cli emit-mlir generic.mlir --top <Top> -o top.mlir
-# 批量叶子模块 emit+pyc-opt
-python3 tools/masstest.py <file.fir>
-# 命名探针（wire/reg 叶子 -> pyc.name -> pycc ProbeRegistry）
-python3 -m src.fir2pyc.cli emit <file.fir> --top <Top> \
-    --probe-names '^Frontend\.(s2_valid|s2_replay)$' -o top.mlir
+# 解析并输出模块统计
+PYTHONPATH=src python3 -m fir2pyc.cli parse design.fir
+
+# .fir -> pyc textual MLIR
+PYTHONPATH=src python3 -m fir2pyc.cli emit design.fir --top Top -o out.mlir
+
+# 已经由 firtool 转好的 FIRRTL 方言 MLIR
+PYTHONPATH=src python3 -m fir2pyc.cli emit-mlir design.mlir --top Top -o out.mlir
+
+# 周期级等价检查：evalfir 参考模型 vs pycc 生成的 C++ 模型
+PYTHONPATH=src python3 -m fir2pyc.cli check design.fir --module Leaf --cycles 100
 ```
 
-pycc 工具链：`pyCircuit-dev/.pycircuit_out/toolchain/install/bin/{pycc,pyc-opt}`。
-发射契约：`docs/pyc_emit_contract.md`（631 行，全部实测）。pytest 用最小
-`PATH` 启动 CLI，所以跑测试前同样要设置 `FIRTOOL`。
+`python3 -m fir2pyc.cli <子命令> --help` 查看完整参数。
 
-### 命名探针（--probe-names）
+### 常用选项（`emit` / `emit-mlir`）
 
-对每个 wire/reg 叶子按 `<Module>.<leaf-path>`（模块名 + 单点 + 拍平后的叶子路径，
-如 `Frontend.s2_valid`、`T.r.p`、`T.v[0]`）做**未锚定** `re.search`，匹配者追加
-`{pyc.name = "..."}`；默认空正则不产生属性，输出与未加该选项逐字节一致。pycc
-`--emit=cpp --observe-named=all` 把命名值注册为 `ProbeRegistry` 字段，driver 用
-`findByPath("<instance>:<pyc.name>")` 读取；默认 `--observe-named=demand` 下仅被
-探针引用的 reg 可能被状态优化删除，完整探针须用 `all`。
+| 选项 | 作用 |
+|---|---|
+| `--top NAME` | 顶层模块名，缺省为 circuit 名 |
+| `--module NAME` | 只降低单个模块 |
+| `--stub-extmodules` | 将外部模块替换为常量桩 |
+| `--keep-extmodules A,B` | 保留指定外部模块为 `pyc.ext_module` |
+| `--ext-registered A,B` | 标记保留的外部模块为已注册（输出注册化） |
+| `--stub-oversized-mems` | 超大存储器替换为桩（会导致读出 0，慎用） |
+| `--mem-reg-bank-cap N` | 存储器寄存器分组上限，默认 64 |
+| `--rewrite-literal OLD=NEW` | 改写源文本中的字面量 |
+| `--strict-widths` | 宽度不匹配时报错而非告警 |
 
-## 架构
+`check` 的主要选项：`--cycles`、`--seed`、`--logic-depth`、`--vs {evalfir,reg-bank}`、
+`--golden-only`、`--workdir`。
 
-- `src/fir2pyc/firdialect/{walk,to_ast,ir}.py` — FIRRTL 方言前端（circt
-  绑定读 generic MLIR，白名单 op -> AST）
-- `src/fir2pyc/ast.py` — 与 lowering 共享的模块 AST
-- `src/fir2pyc/fir_to_ast.py` — `.fir` -> firtool -> 方言前端的入口
-- `src/fir2pyc/lower.py` — lowering 引擎：
-  - 类型拍平（flip XOR）+ 聚合/向量/bundle 展开
-  - last-connect-wins 折叠 + 双向聚合 connect（FIRRTL 3 flipped 成员反向）
-  - 30 种原语映射（含有符号/无符号选择、动态移位、popc 等）
-  - 跨层级裸 UInt 宽度推断（自底向上 + hint 不动点 + 孤儿兜底）
-  - 层级 instance（pyc.Instance）+ 内存寄存器堆降级
-  - v2p 复位 tie-off 约定（%pyc_rst/%pyc_clk tie-off；无条件装载或读取 reset 的
-    无复位 reg 的 init 跟随 next，不依赖 pyc_rst 的接法）
-- `src/fir2pyc/evalfir.py` — 周期级参考求值器（对拍 golden）
-- `tools/masstest.py` — 批量 emit+pyc-opt
+## 目录结构
 
-## 已知边界（v1）
+```
+fir2pyc/
+├── src/fir2pyc/
+│   ├── cli.py           命令行入口（parse / emit / emit-mlir / check）
+│   ├── fir_to_ast.py    .fir → firtool → AST 的入口
+│   ├── firdialect/      读取 firtool 输出的 generic MLIR（walk / ir / to_ast）
+│   ├── ast.py           前端与降低共享的模块 AST
+│   ├── lower.py         AST → pyc textual MLIR
+│   ├── literal_rewrite.py  FIRRTL 字面量的词法级改写
+│   ├── evalfir.py       周期级 FIRRTL 参考求值器
+│   └── eqcheck.py       evalfir 与 pycc C++ 模型的等价检查
+├── tests/               pytest 用例与 firdialect 夹具
+├── tools/               批量测试与对拍脚本
+├── examples/            示例 .fir 与外部模块桩（rocket-ext）
+├── docs/                设计与映射规范
+└── requirements.txt
+```
 
-- >1024 深度 SRAM 需 byte_mem/sync_mem 真映射（现 --stub-oversized-mems 读 0）
-- 跨模块裸 UInt 宽度同步（CSRFile 实例 io.mcontext 在 BoomCore 中 i-1）
-  需全局 InferWidths pass
-- evalfir 等价对拍未接入 cli
+数据流：`.fir` →（firtool）→ generic MLIR →（`firdialect`）→ `ast` →（`lower`）→ pyc MLIR。
+`evalfir` 与 `eqcheck` 是独立的检查路径，不参与转换。
+
+## 示例
+
+`examples/` 中有两个可直接运行的输入：
+
+```bash
+PYTHONPATH=src python3 -m fir2pyc.cli emit examples/demo.fir --top Top -o <输出目录>/demo.mlir
+PYTHONPATH=src python3 -m fir2pyc.cli emit examples/rocket_intxbar.fir --top IntXbar -o <输出目录>/ix.mlir
+```
+
+## 测试
+
+```bash
+pytest tests/
+```
+
+测试依赖 firtool。未设置 `FIRTOOL` 时相关用例会失败。
+
+## 文档
+
+- `docs/fir-dialect-frontend.md`：FIRRTL 方言前端的结构、解析方式与 FIRRTL 1.x 兼容。
+- `docs/fir-to-pyc-mapping.md`：FIRRTL 方言 op 到 pyc op 的映射表与白名单策略。
+- `docs/pyc_emit_contract.md`：pyc textual MLIR 的发射契约（类型、属性、op 语法与约束）。

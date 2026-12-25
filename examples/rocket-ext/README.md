@@ -30,19 +30,20 @@ plusarg readers in Rocket reduce to two symbols.
 
 ## Build and smoke test
 
-  F2P=~/pycircuit-workspace/fir2pyc
-  PYC=~/pycircuit-workspace/pyCircuit-dev
+  F2P=<fir2pyc 根目录>
+  PYC=<pyCircuit 安装目录>          # 含 bin/pycc、bin/pyc-opt、include/、runtime/
   D=$F2P/examples/rocket-ext
+  OUT=<临时输出目录>
 
-  PYTHONPATH=$F2P/src python3 -m fir2pyc.cli emit extsyn.fir --top E -o /tmp/extsyn.mlir
-  $PYC/build/bin/pyc-opt /tmp/extsyn.mlir -o /dev/null
-  $PYC/build/bin/pycc /tmp/extsyn.mlir --emit=cpp -o /tmp/extsyn.cpp
-  $PYC/build/bin/pycc /tmp/extsyn.mlir --emit=verilog -o /tmp/extsyn.v
+  PYTHONPATH=$F2P/src python3 -m fir2pyc.cli emit extsyn.fir --top E -o $OUT/extsyn.mlir
+  $PYC/bin/pyc-opt $OUT/extsyn.mlir -o /dev/null
+  $PYC/bin/pycc $OUT/extsyn.mlir --emit=cpp -o $OUT/extsyn.cpp
+  $PYC/bin/pycc $OUT/extsyn.mlir --emit=verilog -o $OUT/extsyn.v
 
-  g++ -std=c++20 -O0 -I $D/cpp -I $PYC/runtime -I /tmp /tmp/extsyn_tb.cpp -o /tmp/extsyn_tb
-  PYC_PLUSARG_TILELINK_TIMEOUT=42 /tmp/extsyn_tb
+  g++ -std=c++20 -O0 -I $D/cpp -I $PYC/include -I $OUT $OUT/extsyn_tb.cpp -o $OUT/extsyn_tb
+  PYC_PLUSARG_TILELINK_TIMEOUT=42 $OUT/extsyn_tb
 
-  verilator --lint-only -Wno-fatal -I$PYC/runtime/verilog     /tmp/extsyn.v $D/verilog/plusarg_tilelink_timeout.v     $D/verilog/EICG_wrapper.v $D/verilog/SimDTM.v --top-module E
+  verilator --lint-only -Wno-fatal -I$PYC/include/verilog $OUT/extsyn.v $D/verilog/plusarg_tilelink_timeout.v $D/verilog/EICG_wrapper.v $D/verilog/SimDTM.v --top-module E
 
 ## Example input
 

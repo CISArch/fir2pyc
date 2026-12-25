@@ -1,6 +1,6 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/DCacheDataArray.mlir":3:47)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/DCacheDataArray.mlir":3:73)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/DCacheDataArray.mlir":3:100)
+#loc = loc("DCacheDataArray.mlir":3:47)
+#loc1 = loc("DCacheDataArray.mlir":3:73)
+#loc2 = loc("DCacheDataArray.mlir":3:100)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.module"() ({

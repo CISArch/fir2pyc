@@ -1,6 +1,6 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/ClockCrossingReg_w43.mlir":3:52)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/ClockCrossingReg_w43.mlir":3:78)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/ClockCrossingReg_w43.mlir":3:105)
+#loc = loc("ClockCrossingReg_w43.mlir":3:52)
+#loc1 = loc("ClockCrossingReg_w43.mlir":3:78)
+#loc2 = loc("ClockCrossingReg_w43.mlir":3:105)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.module"() ({

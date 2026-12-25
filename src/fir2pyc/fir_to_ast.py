@@ -1,4 +1,4 @@
-"""FIRRTL text front end: firtool to generic dialect MLIR, then the AST."""
+"""FIRRTL front end entry: firtool to generic dialect MLIR, then the AST."""
 
 from __future__ import annotations
 

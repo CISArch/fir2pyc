@@ -220,7 +220,7 @@ def main(argv=None) -> int:
                    help="stub memories deeper than the bank limit (reads 0)")
     p.add_argument("--mem-reg-bank-cap", type=int, default=64,
                    help="depth (entries) below which memories become "
-                        "register banks; deeper ones become pyc.byte_mem")
+                        "register banks; deeper ones become pyc.async_mem_nm")
     p.add_argument("--rewrite-literal", action="append", default=[],
                    metavar="OLD=NEW",
                    help="replace whole literal tokens in the input .fir "

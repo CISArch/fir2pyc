@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-ROCKET_FIR = Path.home() / "temp" / "fir" / "rocket_TestHarness_DefaultConfig.fir"
+ROCKET_FIR = Path(os.environ.get("ROCKET_FIR", "/nonexistent/ROCKET_FIR_not_set"))
 
 
 def emit(tmp_path: Path, fir_text: str, extra: tuple[str, ...] = ()):

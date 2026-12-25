@@ -1,6 +1,6 @@
-#loc = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Queue1_BundleMap.mlir":3:48)
-#loc1 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Queue1_BundleMap.mlir":3:74)
-#loc2 = loc("/home/lidongzhe/pycircuit-workspace/fir2pyc-mlir/tests/fixtures/firdialect/3.3.0/Queue1_BundleMap.mlir":3:101)
+#loc = loc("Queue1_BundleMap.mlir":3:48)
+#loc1 = loc("Queue1_BundleMap.mlir":3:74)
+#loc2 = loc("Queue1_BundleMap.mlir":3:101)
 "builtin.module"() ({
   "firrtl.circuit"() ({
     "firrtl.module"() ({
