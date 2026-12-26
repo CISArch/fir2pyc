@@ -532,7 +532,9 @@ class ModuleLower:
         if not self.probe_re.search(name):
             return ""
         self.stats["probe_named"] = self.stats.get("probe_named", 0) + 1
-        return f" {{pyc.name = {_mlir_string(name)}}}"
+        # pyc.probe (unit attr) is the observation-demand claim: without it
+        # pycc drops the name before ProbeRegistry registration.
+        return f" {{pyc.name = {_mlir_string(name)}, pyc.probe}}"
 
     # ---------------- leaf registry ----------------
     def leaf(self, root: str, path: str, ftype: FirType, is_input: bool = False) -> Leaf:
