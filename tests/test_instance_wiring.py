@@ -518,8 +518,8 @@ def test_probe_names_selects_matching_leaves(tmp_path):
     mlir = emit(tmp_path, PROBE_FIR,
                 extra=("--probe-names", r"T\.(r|mid)$"))
     body = func_body(mlir, "T")
-    assert '{pyc.name = "T.r"}' in body, body
-    assert '{pyc.name = "T.mid"}' in body, body
+    assert '{pyc.name = "T.r", pyc.probe}' in body, body
+    assert '{pyc.name = "T.mid", pyc.probe}' in body, body
     # nothing else gets named
     assert body.count("pyc.name") == 2, body
 
@@ -616,4 +616,4 @@ def test_probe_names_cover_i1_reset_variant(tmp_path):
                 extra=("--probe-names", r"^Q\.r$"))
     assert "pyc.name" in func_body(mlir, "Q")
     variant = func_body(mlir, "Q_rst_i1")
-    assert '{pyc.name = "Q.r"}' in variant, variant
+    assert '{pyc.name = "Q.r", pyc.probe}' in variant, variant
