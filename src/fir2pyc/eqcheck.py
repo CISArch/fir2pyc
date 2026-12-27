@@ -74,11 +74,11 @@ int main(int argc, char** argv) {
     dut.eval();  // settle combinational outputs from current state + inputs
     std::cout << "ST " << c%%PRINTS%% << "\n";
     dut.%%CLK%% = pyc::cpp::Bits<1>{1};
-    dut.tick();
+    dut.tick_sample();
     dut.tick_commit();
     dut.eval();
     dut.%%CLK%% = pyc::cpp::Bits<1>{0};
-    dut.tick();
+    dut.tick_sample();
     dut.tick_commit();
   }
   return 0;
