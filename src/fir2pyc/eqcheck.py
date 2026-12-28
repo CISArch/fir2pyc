@@ -73,13 +73,7 @@ int main(int argc, char** argv) {
     dut.pyc_rst = %%PYCRST%%;  // tie-off, or the reset column with --pyc-rst-reset
     dut.eval();  // settle combinational outputs from current state + inputs
     std::cout << "ST " << c%%PRINTS%% << "\n";
-    dut.%%CLK%% = pyc::cpp::Bits<1>{1};
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
-    dut.%%CLK%% = pyc::cpp::Bits<1>{0};
-    dut.tick_sample();
-    dut.tick_commit();
+    dut.step();
   }
   return 0;
 }
