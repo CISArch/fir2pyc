@@ -34,15 +34,15 @@ convention of verilog2pyc):
 
 Approximations (each counted via note() and reported):
   - bare `reg` (no reset): init follows next (unconditional loads) or
-    `en ? next : q` when the register reads reset as data, so it never
+    the folded hold value when the register reads reset as data, so it never
     resets whatever the trailing %pyc_rst carries; other conditional bare
     regs keep init 0 (power-up 0; a write landing during pyc_rst is lost).
     A bare reg whose every driver feeds literal 0 (or that has no driver at
     all) is constant 0 under the x-0 convention and is folded away at emission
     (`fold_dead_reg` stat) -- the same fold firtool makes; otherwise the
     netlist keeps a flop with neither a reset nor a defined power-up value.
-    The same fold runs once more after the next/enable expressions have been
-    resolved, so a bare reg whose next value or enable *folds* to constant 0
+    The same fold runs once more after the next expressions have been
+    resolved, so a bare reg whose next value *folds* to constant 0
     (nodes, refs to folded regs, constant conditions) goes too.
   - regreset whose reset expression is not the primary reset port.
   - reg whose clock expression is not the primary clock port reference.
@@ -474,7 +474,6 @@ class ModuleLower:
         self.wire_ssa: dict = {}        # leaf key -> wire SSA (data wires only)
         self.reg_ssa: dict = {}         # leaf key -> Q SSA
         self.reg_next_wire: dict = {}   # leaf key -> next wire SSA
-        self.reg_en_wire: dict = {}     # leaf key -> enable wire SSA
         self.inst_out_ssa: dict = {}    # (root, path) -> SSA from instance
         self.bare_port_paths: set = set()
         self.primary_clock_leaf: "Leaf | None" = None
@@ -512,12 +511,10 @@ class ModuleLower:
         self.variant_symbols: dict = {}    # module name -> i1-reset variant
         self.inst_variant: dict = {}       # instance name -> call child variant
         self.inst_i1_reset: set = set()    # instance leaf key -> i1 argument
-        self.flush_reg_keys: set = set()   # leaf key -> reset folded into d/en
+        self.flush_reg_keys: set = set()   # leaf key -> reset folded into d
         self.flush_reg_reset: dict = {}    # leaf key -> reset expression
         self.flush_reg_sig: dict = {}      # leaf key -> resolved i1 flush
         self.flush_reg_init: dict = {}     # leaf key -> init SSA (mux arm)
-        self.flush_en_base: dict = {}      # leaf key -> un-flushed enable SSA
-        self.flush_en_extra: dict = {}     # leaf key -> enable wire incl. flush
         self.fixmap: dict = {}
         self.stats = {"approx_reset": 0, "approx_clock": 0, "extmod_inst": 0,
                       "dyn_lhs": 0, "dyn_read_err": 0, "default_width": 0,
@@ -1936,7 +1933,7 @@ class ModuleLower:
                 for nw, q in entries:
                     self.lines.append(
                         f"  {q} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
-                        f"{self._const(1, 1)}, {nw}, {self._const(0, w)} : i{w}")
+                        f"{nw}, {self._const(0, w)} : i{w}")
             info["banks"] = info.pop("banks_todo")
 
     def _clock_arg(self) -> str:
@@ -1963,49 +1960,11 @@ class ModuleLower:
                 clk = self._reg_clock(r, root)
                 rst, init = self._reg_reset_init(r, lf)
                 follow_next = init is None
-                has_uncond = any(c is None for c, _v, _r in lf.drivers)
-                if lf.drivers and not has_uncond:
-                    # conditional-only register: enable = OR(driver conds)
-                    # so the reg HOLDS its Q when no condition fires (FIRRTL
-                    # hold semantics); a const-0 D base is then harmless
-                    en = self.tmp()
-                    self.lines.append(f"  {en} = pyc.wire : i1")
-                    self.reg_en_wire[key] = en
-                elif lf.drivers:
-                    en = self._const(1, 1)
-                else:
-                    # no FIRRTL connect at all: the reg must hold its value
-                    # forever (en=1 + undriven D would load const 0 -- e.g.
-                    # CSRFile reg_misa losing its reset value after cycle 0)
-                    en = self._const(0, 1)
-                init_wire = None
                 if follow_next:
-                    if en == self._const(1, 1):
-                        init = nw
-                    else:
-                        init = init_wire = self.tmp()
-                        self.lines.append(
-                            f"  {init} = pyc.wire : {lf.pyctype()}")
-                if key in self.flush_reg_keys:
-                    # i1-reset variant: en must also fire on the flush.
-                    # Keep the un-flushed enable (const or its own wire) and
-                    # OR the flush in via a separate wire assigned later, so
-                    # a conditional-driver enable wire still gets its
-                    # ordinary assignment in _emit_assigns.
-                    enw = self.tmp()
-                    self.lines.append(f"  {enw} = pyc.wire : i1")
-                    self.flush_en_base[key] = en
-                    self.flush_en_extra[key] = enw
-                    en = enw
+                    init = nw
                 self.lines.append(
-                    f"  {q} = pyc.reg {clk}, {rst}, {en}, {nw}, "
+                    f"  {q} = pyc.reg {clk}, {rst}, {nw}, "
                     f"{init}{self._probe_attr(lf)} : {lf.pyctype()}")
-                if init_wire is not None:
-                    mx = self.tmp()
-                    t = lf.pyctype()
-                    self.lines.append(
-                        f"  {mx} = pyc.mux {en}, {nw}, {q} : i1, {t}, {t} -> {t}")
-                    self.lines.append(f"  pyc.assign {init_wire}, {mx} : {t}")
                 self.reg_ssa[key] = q
                 self.reg_next_wire[key] = nw
 
@@ -2054,9 +2013,9 @@ class ModuleLower:
 
     def _reg_reset_init(self, r: Reg, lf: Leaf) -> tuple:
         if r.reset is None or (r.reset.kind == "lit" and r.reset.value == 0):
-            # Never resets: init=None makes _emit_regs track `en ? next : q`
-            # while pyc_rst is asserted; a conditional bare reg that never
-            # reads reset keeps init 0 (the hold mux is a polled comb op).
+            # Never resets: init=None makes _emit_regs track the next value
+            # (hold included) while pyc_rst is asserted; a conditional bare reg
+            # that never reads reset keeps init 0.
             self.stats["unreset_reg"] = self.stats.get("unreset_reg", 0) + 1
             unconditional = any(c is None for c, _v, _r in lf.drivers)
             if (unconditional or r.reset is not None
@@ -2069,7 +2028,7 @@ class ModuleLower:
             net = self._reset_net_ssa(r.reset)
             if net is not None:
                 return net, self._resolve_init(r.init, lf)
-            # i1 variant: fold the flush into D/EN; the primitive rst arg
+            # i1 variant: fold the flush into D; the primitive rst arg
             # only carries the enclosing design reset
             init = self._resolve_init(r.init, lf)
             key = lf.key()
@@ -2637,29 +2596,6 @@ class ModuleLower:
                     f"i1, {lf.pyctype()}, {lf.pyctype()} -> {lf.pyctype()}")
                 ssa = m
             self.lines.append(f"  pyc.assign {nw}, {ssa} : {lf.pyctype()}")
-        for key, enw in self.reg_en_wire.items():
-            lf = self.leaves[key]
-            en = None
-            for c, _v, _r in lf.drivers:
-                if c is None:
-                    continue
-                cs, cw, cs_ = self._resolve_value(c, 1, False)
-                cs, cw, _ = self._extend(cs, cw, cs_, 1, False)
-                if en is None:
-                    en = cs
-                else:
-                    o = self.tmp()
-                    self.lines.append(f"  {o} = pyc.or {en}, {cs} : i1, i1 -> i1")
-                    en = o
-            if en is None:
-                en = self._const(1, 1)
-            self.lines.append(f"  pyc.assign {enw}, {en} : i1")
-        for key, enw in self.flush_en_extra.items():
-            fl = self._flush_signal(key)
-            o = self.tmp()
-            self.lines.append(
-                f"  {o} = pyc.or {self.flush_en_base[key]}, {fl} : i1, i1 -> i1")
-            self.lines.append(f"  pyc.assign {enw}, {o} : i1")
         self._emit_mem_writes()
 
     def _emit_mem_writes(self) -> None:
@@ -2897,6 +2833,17 @@ class ModuleLower:
             f'i{st["nb2"]}, !pyc.clock) -> i{st["pad"]}')
         return bm
 
+    def _emit_held_addr(self, en: str, addr: str, abits: int) -> str:
+        nw, q = self.tmp(), self.tmp()
+        self.lines.append(f"  {nw} = pyc.wire : i{abits}")
+        self.lines.append(
+            f"  {q} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
+            f"{nw}, {self._const(0, abits)} : i{abits}")
+        if self._const_of(en) != (1, 1):
+            addr = self._emit_mux(en, addr, q, abits)
+        self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
+        return q
+
     def _real_mem_raddr(self, info: dict, decl, st: dict) -> str:
         abits = idx_width(info["depth"])
         declinfo = self.memport_info[decl.name]
@@ -2904,13 +2851,7 @@ class ModuleLower:
             q_addr = declinfo.get("addr_q")
             if q_addr is None:
                 en, addr = self._memport_en_addr(decl.name, declinfo)
-                nw, q_addr = self.tmp(), self.tmp()
-                self.lines.append(f"  {nw} = pyc.wire : i{abits}")
-                self.lines.append(
-                    f"  {q_addr} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
-                    f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
-                self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
-                declinfo["addr_q"] = q_addr
+                q_addr = declinfo["addr_q"] = self._emit_held_addr(en, addr, abits)
             eaddr = q_addr
         else:  # infer: asynchronous read at the declared index
             eaddr, _aw, _as = self._resolve_value(decl.index, abits, False)
@@ -3744,13 +3685,7 @@ class ModuleLower:
             q_addr = declinfo.get("addr_q")
             if q_addr is None:
                 en, addr = self._memport_en_addr(decl.name, declinfo)
-                nw, q_addr = self.tmp(), self.tmp()
-                self.lines.append(f"  {nw} = pyc.wire : i{abits}")
-                self.lines.append(
-                    f"  {q_addr} = pyc.reg {self._clock_arg()}, {self.rst_arg}, "
-                    f"{en}, {nw}, {self._const(0, abits)} : i{abits}")
-                self.lines.append(f"  pyc.assign {nw}, {addr} : i{abits}")
-                declinfo["addr_q"] = q_addr
+                q_addr = declinfo["addr_q"] = self._emit_held_addr(en, addr, abits)
             acc = None
             for i, (_nw, q) in enumerate(banks):
                 hit = self._addr_en_hit(q_addr, self._const(1, 1), i, depth)

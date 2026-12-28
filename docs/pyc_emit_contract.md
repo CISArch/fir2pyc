@@ -181,28 +181,27 @@ ZERO_METRICS = ('{"ast_node_count":0,"collection_count":0,"collection_instance_c
 ### 3.5 pyc.reg（时序核心）
 
 ```
-语法： %q = pyc.reg %clk, %rst, %en, %next, %init : T
-      %q = pyc.reg %clk, %rst, %enable, %next, %init : i1
+语法： %q = pyc.reg %clk, %rst, %next, %init : T
 ```
 
-- **操作数顺序固定 5 个**：`clk(!pyc.clock), rst(!pyc.reset), en(i1), next(T), init(T)`；结果 `q: T`；next/init/q 三者类型必须相同。
-- 语义 = `pyc_reg.v:12-17`：**posedge clk；rst 高 → q<=init（同步复位）；否则 en 高 → q<=next；en 低保持**。
+- **操作数顺序固定 4 个**：`clk(!pyc.clock), rst(!pyc.reset), next(T), init(T)`（没有 en）；结果 `q: T`；next/init/q 三者类型必须相同。
+- 语义 = `pyc_reg.v:12-17`：**posedge clk；rst 高 → q<=init（同步复位）；否则 q<=next**。
   ```verilog
   always @(posedge clk) begin
     if (rst) q <= init;
-    else if (en) q <= d;
+    else q <= d;
   end
   ```
-- 使能恒 1 就发一个常量：`%c1 = pyc.constant 1 : i1`。
+- 保持用数据通路表达：`%next = pyc.mux %en, %new, %q`。
 - 复位端语义上属于**原语**（打进 init）；设计级复位若已折进 next 路 mux（async2sync 风格），接一个永远为 0 的 `!pyc.reset`。
-- 向量寄存器合法：`%q = pyc.reg %clk, %rst, %one, %nx, %c0 : vector<4xi8>`（；Verilog 发射仅支持标量 reg——CppEmitter 无此限制）。
+- 向量寄存器合法：`%q = pyc.reg %clk, %rst, %nx, %c0 : vector<4xi8>`（；Verilog 发射仅支持标量 reg——CppEmitter 无此限制）。
 
 ### 3.6 pyc.delay_line / pyc.delay_tap（可选）
 
 ```
-语法： %dl  = pyc.delay_line %clk, %rst, %en, %next, %init {depth = N : i64} : T
+语法： %dl  = pyc.delay_line %clk, %rst, %next, %init {depth = N : i64} : T
       %tap = pyc.delay_tap %dl {depth = M : i64} : T
-      %q = pyc.delay_line %clk, %rst, %en, %in, %init {depth = 4 : i64} : i8
+      %q = pyc.delay_line %clk, %rst, %in, %init {depth = 4 : i64} : i8
 ```
 
 - delay_line = DEPTH 级同控制寄存器级联的紧凑形式，`depth > 1` 必须；操作数序与 reg 相同。
@@ -385,9 +384,8 @@ pyc 是 SSA：**值只能定义一次**，而硬件里有反馈环。标准做�
 1. **reg/存储器读口的 Q 侧用 `pyc.wire` 代理**：先 `pyc.wire` 占位，组合逻辑照常用它，`pyc.reg` 与 `pyc.async_mem_nm` 放在组合 cell 之后发射，最后 `pyc.assign` 把真实 Q 接回 wire。这样存储器写口不构成读数据的组合前驱。
    ```mlir
    %held__next = pyc.wire {pyc.name = "held__next"} : i1
-   %enable = pyc.constant 1 : i1
    %init = pyc.constant 0 : i1
-   %q = pyc.reg %clk, %rst, %enable, %held__next, %init : i1
+   %q = pyc.reg %clk, %rst, %held__next, %init : i1
    %held = pyc.alias %q {pyc.name = "held"} : i1
    ...组合逻辑用 %held...
    pyc.assign %held__next, <D 值> : i1
@@ -404,7 +402,7 @@ pyc 是 SSA：**值只能定义一次**，而硬件里有反馈环。标准做�
 - 位数组约定 **LSB-first**（index i = 第 i 位）；`pyc.concat` 首参数是**最高位段**，concat 处数组反序。
 - `pyc.mux %sel, %tval, %fval ≡ sel ? tval : fval`；Yosys `$mux` A 是 S==0 分支，**数据序交换**。
 - `pyc.extract %x [i] -> i1`；`{lsb, msb}` → `i(msb-lsb+1)`，msb inclusive。
-- `pyc.reg %clk, %rst, %en, %next, %init : T`（posedge、同步复位到 init）。
+- `pyc.reg %clk, %rst, %next, %init : T`（posedge、同步复位到 init；保持为 `next = mux(en, new, q)`）。
 - **原语复位用 tie-off 端口**：模块参数表末尾追加 `%pyc_rst : !pyc.reset`，测试台不驱动时读作 0，原语复位恒不生效。设计 rst/reset 端口是普通 i1 数据（复位已折进 D 路 mux）——否则没复位的触发器和存储器会在设计复位期被清掉，存储器写入也会丢失。
 - 时序切割用 `pyc.wire + pyc.assign`（§4 第 1 条模式）：每个 DFF、每个存储器读口各一个 wire 代理；存储器写口不进入读数据的组合拓扑。
 - 异步复位 `$adff` 降为同步 reg：D' = `ARST ? ARST_VALUE : D`。
@@ -531,9 +529,10 @@ module attributes {pyc.top = @Top, pyc.frontend.contract = "pycircuit"} {
                   pyc.struct.collections = "[]"} {
     %c0 = pyc.constant 0 : i8
     %next = pyc.wire {pyc.name = "count__next"} : i8
-    %count = pyc.reg %clk, %rst, %en, %next, %c0 : i8
+    %count = pyc.reg %clk, %rst, %next, %c0 : i8
     %sum = pyc.add %count, %inc : i8, i8 -> i8
-    pyc.assign %next, %sum : i8
+    %held = pyc.mux %en, %sum, %count : i1, i8, i8 -> i8
+    pyc.assign %next, %held : i8
     return %count : i8
   }
 

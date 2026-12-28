@@ -87,7 +87,7 @@
 | 方言 op | AST | pyc |
 | --- | --- | --- |
 | `firrtl.wire` | `Wire(name, type)` | `pyc.wire : iN` |
-| `firrtl.reg` | `Reg(name, type, clock)` | `pyc.reg clk, rst, en, d, init` |
+| `firrtl.reg` | `Reg(name, type, clock)` | `pyc.reg clk, rst, d, init` |
 | `firrtl.regreset` | `Reg(..., reset, init)` | 同上，rst 用真实复位信号 |
 | `firrtl.node` | `Node(name, expr)` | 内联到使用者，或 `pyc.wire` |
 | `firrtl.strictconnect` `firrtl.connect` | `Connect(lhs, rhs)` | `pyc.assign` |
@@ -104,8 +104,8 @@
 
 `when` 的展开：条件成为 `pyc.mux` 的选择端，分支内每个被写目标各自累成一条
 mux 链（后写覆盖先写），因此没有 block/region，产物是单一线性函数体。
-寄存器在无 `reset` 时按“永不复位”处理：`en` 取常量 1，`init` 用一条
-额外 mux 链表达（`unreset_reg` 近似）。
+条件写的寄存器把保持写进 next（`mux(cond, new, q)`）。寄存器在无 `reset` 时按“永不复位”处理：
+需要在复位期跟随数据时 `init` 取 next 本身（`unreset_reg` 近似）。
 
 ## 存储
 

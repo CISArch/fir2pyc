@@ -141,11 +141,10 @@ def test_dynamic_instance_reset_is_a_flush(tmp_path: Path) -> None:
     assert re.search(rf"{re.escape(args[rst_idx])} = pyc\.or ", top)
     assert re.search(r"pyc\.reset_active %arg1 : i1", top)
 
-    # The child register folds the flush into D and EN.
+    # The child register folds the flush into D.
     qv = func_body(mlir, "Q_rst_i1")
     q_rst = f"%arg{rst_idx}"
     assert re.search(rf"pyc\.mux {re.escape(q_rst)},", qv)
-    assert re.search(rf"pyc\.or %\w+, {re.escape(q_rst)} : i1, i1 -> i1", qv)
 
 
 # --- (a) the child reset port is named `rst`, not `reset` ------------------
