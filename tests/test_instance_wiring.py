@@ -285,9 +285,9 @@ def test_never_reset_reg_tracks_next_during_reset(tmp_path):
     body = func_body(emit(tmp_path, UNRESET_FIR), "T")
     reg = [ln for ln in body.splitlines() if "pyc.reg" in ln]
     assert reg, body
-    m = re.search(r"pyc\.reg (\S+), (\S+), (\S+), (\S+), (\S+)", reg[0])
+    m = re.search(r"pyc\.reg (\S+), (\S+), (\S+), (\S+)", reg[0])
     assert m, reg[0]
-    d_operand, init_operand = m.group(4), m.group(5)
+    d_operand, init_operand = m.group(3), m.group(4)
     # `d` is the wire driven from the input; init must be that same value, not
     # a constant 0.
     assert init_operand != "pyc::cpp::Bits<8>{}" and "constant 0" not in body, body

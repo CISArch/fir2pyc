@@ -171,10 +171,10 @@ def _emit(tmp_path, text: str) -> str:
     return out.read_text()
 
 
-def _regs(mlir: str) -> list[tuple[str, str, str, str]]:
-    """(q, en, next, init) of every pyc.reg, in operand order."""
-    return [(m[0], m[3], m[4], m[5]) for m in re.findall(
-        r"(%\w+) = pyc\.reg (%\w+), (%\w+), (%\w+), (%\w+), (%\w+) : i\d+",
+def _regs(mlir: str) -> list[tuple[str, str, str]]:
+    """(q, next, init) of every pyc.reg, in operand order."""
+    return [(m[0], m[3], m[4]) for m in re.findall(
+        r"(%\w+) = pyc\.reg (%\w+), (%\w+), (%\w+), (%\w+) : i\d+",
         mlir)]
 
 
@@ -183,22 +183,21 @@ def test_bare_reg_init_follows_next(tmp_path):
     regs = _regs(mlir)
     assert len(regs) == 3, regs
     # seen: unconditional load, init is the next wire itself
-    assert any(init == nw for _q, _en, nw, init in regs), regs
+    assert any(init == nw for _q, nw, init in regs), regs
     # flag: real reset, init is a constant
     assert any(re.search(rf"{init} = pyc\.constant ", mlir) for init in
-               (init for _q, _en, _nw, init in regs)), regs
-    # hold: conditional load that reads reset, init = en ? next : q
-    q, en, nw, init = next(r for r in regs if r[3] != r[2]
-                           and f"pyc.assign {r[3]}, " in mlir)
-    assert re.search(
-        rf"(%\w+) = pyc\.mux {en}, {nw}, {q} : i1, i1, i1 -> i1\n"
-        rf"  pyc\.assign {init}, \1 : i1", mlir), regs
+               (init for _q, _nw, init in regs)), regs
+    # hold: conditional load that reads reset, init follows the held next
+    assert any(
+        init == nw and re.search(
+            rf"= pyc\.mux %\w+, %\w+, {q} : i1, i1, i1 -> i1", mlir)
+        for q, nw, init in regs), regs
 
 
 def test_conditional_bare_reg_without_reset_read_keeps_init0(tmp_path):
     mlir = _emit(tmp_path, COUNT_ONLY)
-    (q, en, nw, init), = _regs(mlir)
-    assert re.search(rf"{init} = pyc\.constant 0 : i4", mlir), (q, en, nw, init)
+    (q, nw, init), = _regs(mlir)
+    assert re.search(rf"{init} = pyc\.constant 0 : i4", mlir), (q, nw, init)
 
 
 @pytest.mark.skipif(not os.environ.get("PYCC"),
