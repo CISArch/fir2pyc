@@ -2731,7 +2731,8 @@ class ModuleLower:
                 wports_by_mem.setdefault(pinfo["decl"].mem, []).append((pname, pinfo))
         for mname, info in self.mems.items():
             if info.get("real"):
-                self._real_mem_ensure_all(info)
+                # storage ops come from _emit_real_mems, once the outputs
+                # have resolved their reads as well
                 continue
             wports = wports_by_mem.get(mname, [])
             for p, entries in info["banks"].items():
@@ -2832,6 +2833,14 @@ class ModuleLower:
         only have to be unique).
         """
         names = info.setdefault("field_op_names", {})
+        if field in names:
+            # A further op on an already-named field (a second read port)
+            # takes the next free number; the lane number stays with the first.
+            self._mem_op_seq += 1
+            n = f"{self.symbol}_mem_{self._mem_op_seq}"
+            while n in self.arg_names_used:  # PYC945: no port-path collision
+                n += "_"
+            return n
         n = names.get(field)
         if n is not None:
             return n
