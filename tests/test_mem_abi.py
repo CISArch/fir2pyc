@@ -113,7 +113,7 @@ def test_async_mem_nm_byte_address(tmp_path):
             re.escape(waddr) + r" = pyc\.shli %\S+ \{amount = 2\} : i9", shift), shift
     shifted = [a for a in read_addrs if re.fullmatch(r"%v\d+", a) and any(
         re.fullmatch(re.escape(a) + r" = pyc\.shli %\S+ \{amount = 2\} : i9", x) for x in lines)]
-    assert len(shifted) == len(ops) - 1, (ops, read_addrs)
+    assert len(shifted) == len(ops), (ops, read_addrs)
 
 
 WIDE_SMEM_FIR = WIDE_MEM_FIR.replace("cmem m", "smem m")
@@ -220,3 +220,55 @@ def test_vector_mem_lanes_named_by_vector_index(tmp_path):
         lane_to_byte[int(name)] = extract_lsb[wd]
     # lane k holds byte k-1, i.e. bits [8(k-1)+7 : 8(k-1)] of the written word
     assert lane_to_byte == {1: 0, 2: 8, 3: 16, 4: 24}, lane_to_byte
+
+
+def mem_op_names(text: str) -> list:
+    return [re.search(r'name = "([^"]*)"', ln).group(1)
+            for ln in text.splitlines()
+            if re.search(r'"pyc\.(async|sync)_mem_nm"\(', ln)]
+
+
+def test_storage_op_names_unique_in_module(tmp_path):
+    # The lanes are read only through `node`s feeding an output port, so their
+    # reads are resolved after the body. Every storage op of the module must
+    # still get its own name, and the lane number must belong to the op the
+    # outputs read from (one op per lane here).
+    text, _ = run_emit(tmp_path, LANE_MEM_FIR)
+    names = mem_op_names(text)
+    assert len(names) == len(set(names)), names
+    assert sorted(names) == [f"M_mem_{k}" for k in range(1, 5)], names
+
+
+TWO_READS_FIR = """\
+FIRRTL version 1.1.0
+circuit M :
+  module M :
+    input clock : Clock
+    input reset : UInt<1>
+    input raddr0 : UInt<7>
+    input raddr1 : UInt<7>
+    input waddr : UInt<7>
+    input wdata : UInt<8>
+    input we : UInt<1>
+    output q0 : UInt<8>
+    output q1 : UInt<8>
+
+    smem m : UInt<8>[128]
+
+    read mport r0 = m[raddr0], clock
+    read mport r1 = m[raddr1], clock
+    write mport w = m[waddr], clock
+    when we :
+      w <= wdata
+    q0 <= r0
+    q1 <= r1
+"""
+
+
+def test_each_read_port_storage_op_has_unique_name(tmp_path):
+    # one storage op per read port of a field: the second one must not reuse
+    # the field's number
+    text, _ = run_emit(tmp_path, TWO_READS_FIR)
+    names = mem_op_names(text)
+    assert len(names) == 2, names
+    assert names[0] != names[1], names
